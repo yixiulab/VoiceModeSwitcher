@@ -1,4 +1,4 @@
-// 一键声音模式 v2.0（多设备电脑透明评分、耳麦配对、拿不准先确认） — Voicemeeter Banana 三模式切换（翻译 / 正常 / 共享）
+// 一键声音模式 v2.2（窗口分辨率适配 + A1 输出失效自动修复 + 多设备透明评分、耳麦配对、拿不准先确认） — Voicemeeter Banana 三模式切换（翻译 / 正常 / 共享）
 // C# WinForms, .NET Framework, 零第三方依赖。Remote API / CoreAudio 全部手写互操作。
 using System;
 using System.Collections.Generic;
@@ -64,6 +64,8 @@ namespace VoiceModeSwitcher
         public bool AutoStart = false; // 开机自启（托盘常驻自动指派），默认关
         public string PrevDefaultRenderId = "", PrevDefaultCaptureId = "";
         public bool DefaultsSaved = false;
+        public int MainWinX = 0, MainWinY = 0, MainWinW = 0, MainWinH = 0; // 主窗口大小位置（0=未保存，自动适配屏幕）
+        public int WizardWinX = 0, WizardWinY = 0, WizardWinW = 0, WizardWinH = 0;
 
         public Controls ToControls()
         {
@@ -104,6 +106,10 @@ namespace VoiceModeSwitcher
             w("PrevDefaultRenderId", PrevDefaultRenderId);
             w("PrevDefaultCaptureId", PrevDefaultCaptureId);
             w("DefaultsSaved", DefaultsSaved ? "1" : "0");
+            w("MainWinX", MainWinX.ToString()); w("MainWinY", MainWinY.ToString());
+            w("MainWinW", MainWinW.ToString()); w("MainWinH", MainWinH.ToString());
+            w("WizardWinX", WizardWinX.ToString()); w("WizardWinY", WizardWinY.ToString());
+            w("WizardWinW", WizardWinW.ToString()); w("WizardWinH", WizardWinH.ToString());
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             File.WriteAllText(path, sb.ToString(), Encoding.UTF8);
         }
@@ -143,6 +149,14 @@ namespace VoiceModeSwitcher
                         case "PrevDefaultRenderId": c.PrevDefaultRenderId = v; break;
                         case "PrevDefaultCaptureId": c.PrevDefaultCaptureId = v; break;
                         case "DefaultsSaved": c.DefaultsSaved = v == "1"; break;
+                        case "MainWinX": if (int.TryParse(v, out n)) c.MainWinX = n; break;
+                        case "MainWinY": if (int.TryParse(v, out n)) c.MainWinY = n; break;
+                        case "MainWinW": if (int.TryParse(v, out n)) c.MainWinW = n; break;
+                        case "MainWinH": if (int.TryParse(v, out n)) c.MainWinH = n; break;
+                        case "WizardWinX": if (int.TryParse(v, out n)) c.WizardWinX = n; break;
+                        case "WizardWinY": if (int.TryParse(v, out n)) c.WizardWinY = n; break;
+                        case "WizardWinW": if (int.TryParse(v, out n)) c.WizardWinW = n; break;
+                        case "WizardWinH": if (int.TryParse(v, out n)) c.WizardWinH = n; break;
                     }
                 }
             }
@@ -311,6 +325,14 @@ namespace VoiceModeSwitcher
             if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
             string ca = CoreName(a), cb = CoreName(b);
             return ca == cb || (ca.Length >= 4 && cb.Contains(ca)) || (cb.Length >= 4 && ca.Contains(cb));
+        }
+        // 设备名是否指同一台（序号前缀/截断差异容忍），A1 健康判定与读回验证共用
+        public static bool NamesMatch(string a, string b) { return SameDeviceName(a, b); }
+        public static bool NameInList(string name, List<string> names)
+        {
+            if (string.IsNullOrEmpty(name) || names == null) return false;
+            foreach (string n in names) if (SameDeviceName(name, n)) return true;
+            return false;
         }
         // ---- v2.0 多设备选择：透明评分 + 耳麦配对 + 拿不准先确认 ----
         public class ScoredDevice
@@ -531,6 +553,72 @@ namespace VoiceModeSwitcher
         {
             var scored = ScoreAll(candidates, false, systemDefaultName, "", "", null);
             return scored.Count > 0 ? scored[0].Device : null;
+        }
+
+        // ---- v2.1 A1 自动修复改选：只从当前已连接的真实输出里按现有评分选 ----
+        public class SpeakerPick
+        {
+            public DeviceInfo Device;                 // 选中的（拿不准时也给出，供提示确认）
+            public List<ScoredDevice> Candidates = new List<ScoredDevice>();
+            public bool NeedsConfirmation;            // 评分接近/只剩显示器音箱：不硬选，等用户确认
+            public string ConfirmationReason = "";
+        }
+        // 蓝牙耳机判定（名字/HardwareId 特征）：蓝牙耳机采样率（HFP 16k/44.1k 与引擎 48k 不合）、
+        // 被其他软件独占、断连都会让 A1 打不开（真机：JLab GO Pop+ 48kHz 报错），修复时降分/黑名单。
+        public static bool IsBluetoothLike(string name, string hardwareId)
+        {
+            string n = ((name ?? "") + " " + (hardwareId ?? "")).ToLowerInvariant();
+            string[] keys = { "bluetooth", "蓝牙", "hands-free", "hands free", "airpods", "buds",
+                "earbuds", "jlab", "freebuds", "bthenum", "a2dp", "hfp" };
+            foreach (string k in keys) if (n.Contains(k)) return true;
+            return false;
+        }
+        // outputs=Voicemeeter 输出枚举；activeNames=Windows 已连接输出端点名（为空表示没拿到名单，
+        // 此时退而以 Voicemeeter 枚举为准，不误判全部断开）。已断开的保存设备直接排除，
+        // 不会因为「以前确认过」的高分被重新选回一台不在场的耳机。
+        // excludedNames=本次运行失效黑名单（绝不再选）；preferWired=A1 修复时蓝牙降分、有线优先。
+        public static SpeakerPick PickConnectedSpeaker(List<DeviceInfo> outputs,
+            string systemDefaultName, string savedName, string savedHardwareId, List<string> activeNames,
+            List<string> excludedNames, bool preferWired)
+        {
+            var pick = new SpeakerPick();
+            var real = RealCandidates(outputs ?? new List<DeviceInfo>());
+            var connected = new List<DeviceInfo>();
+            foreach (DeviceInfo d in real)
+            {
+                if (excludedNames != null && NameInList(d.Name, excludedNames)) continue;
+                if (activeNames == null || activeNames.Count == 0 || IsActiveEndpoint(d, activeNames))
+                    connected.Add(d);
+            }
+            pick.Candidates = ScoreAll(connected, false, systemDefaultName, savedName, savedHardwareId, activeNames);
+            if (preferWired)
+            {
+                foreach (ScoredDevice c in pick.Candidates)
+                    if (IsBluetoothLike(c.Device.Name, c.Device.HardwareId) &&
+                        !IsSavedDevice(c.Device, savedName, savedHardwareId))
+                    { c.Score -= 60; c.Reasons.Add("蓝牙耳机，A1 修复优先有线，降分"); }
+                pick.Candidates.Sort((a, b) => b.Score != a.Score ? b.Score.CompareTo(a.Score)
+                    : string.Compare(a.Device.Name, b.Device.Name, StringComparison.OrdinalIgnoreCase));
+            }
+            if (pick.Candidates.Count == 0) return pick;
+            pick.Device = pick.Candidates[0].Device;
+            if (IsDisplaySpeaker(pick.Device.Name))
+            {
+                // 只剩显示器音箱：外放会回环，绝不自动切过去，等用户连耳机/确认
+                pick.NeedsConfirmation = true;
+                pick.ConfirmationReason = "只检测到显示器音箱 " + pick.Device.Name + "，请先连上耳机";
+                return pick;
+            }
+            bool usedSaved = IsSavedDevice(pick.Device, savedName, savedHardwareId);
+            if (!usedSaved && pick.Candidates.Count > 1 &&
+                !IsDisplaySpeaker(pick.Candidates[1].Device.Name) &&
+                pick.Candidates[0].Score - pick.Candidates[1].Score <= 35)
+            {
+                pick.NeedsConfirmation = true;
+                pick.ConfirmationReason = "有几台耳机/音箱评分接近（" + pick.Candidates[0].Device.Name +
+                    " / " + pick.Candidates[1].Device.Name + "），请点「设备设置」一键配置确认一次";
+            }
+            return pick;
         }
     }
 
@@ -1333,6 +1421,12 @@ namespace VoiceModeSwitcher
     {
         public Dictionary<string, float> Params = new Dictionary<string, float>();
         public Dictionary<string, string> Strings = new Dictionary<string, string>();
+        // v2.1 A1 自测模拟：输出枚举覆盖、重启计数、Bus 写入失败、Bus 读回覆盖/前 N 次读回失败
+        public List<DeviceInfo> OutputsOverride;
+        public int RestartCount;
+        public bool FailBusSet;
+        public string BusReadbackOverride;
+        public int FailBusReadCount;
         public bool Available { get { return true; } }
         public string LastError { get { return ""; } }
         public int VoicemeeterType { get { return 2; } }
@@ -1350,6 +1444,7 @@ namespace VoiceModeSwitcher
         }
         public List<DeviceInfo> OutputDevices()
         {
+            if (OutputsOverride != null) return OutputsOverride;
             return new List<DeviceInfo>
             {
                 new DeviceInfo { Name = "耳机 (USB Audio)", HardwareId = "HID-HP", Type = 3, IsInput = false },
@@ -1362,6 +1457,7 @@ namespace VoiceModeSwitcher
         public bool GetFloat(string name, out float value) { return Params.TryGetValue(name, out value); }
         public bool SetString(string name, string value)
         {
+            if (FailBusSet && name == "Bus[0].Device.wdm") return false;
             Strings[name] = value;
             // 模拟官方语义：Device.wdm 只写，读回走只读的 Device.name
             if (name.EndsWith(".Device.wdm"))
@@ -1371,11 +1467,15 @@ namespace VoiceModeSwitcher
         public bool GetString(string name, out string value)
         {
             if (name.EndsWith(".Device.wdm")) { value = ""; return false; } // 只写参数读回为空
+            if (name == "Bus[0].Device.name" && FailBusReadCount > 0)
+            { FailBusReadCount--; value = ""; return false; } // 模拟 A1 打开失败读回报错
+            if (name == "Bus[0].Device.name" && BusReadbackOverride != null)
+            { value = BusReadbackOverride; return true; }
             return Strings.TryGetValue(name, out value);
         }
         public int IsDirty() { return 0; }
         public float Strip4Level() { return -200; }
-        public bool RestartEngine() { Params["Command.Restart"] = 1; return true; }
+        public bool RestartEngine() { Params["Command.Restart"] = 1; RestartCount++; return true; }
         public void Dispose() { }
     }
 
@@ -1403,6 +1503,263 @@ namespace VoiceModeSwitcher
                     failed.Add(kv.Key + " 期望 " + kv.Value + " 实际 " + actual);
             }
             return failed;
+        }
+    }
+
+    // ---- v2.1 A1 输出设备失效自动修复 ----
+    // 真机故障：Voicemeeter 弹 Failed to Open Main Output Device (A1)（0x88890008），
+    // 蓝牙耳机（如 JLab GO Pop+ 48kHz）采样率不合/被独占/断连最常见。普通用户不该去
+    // Voicemeeter 里选 A1：本类在一键配置/切模式/常驻监测时检测失效，自动改选已连接
+    // 有线耳机/音箱（现有评分、蓝牙降分、失效设备本次运行黑名单），重启引擎后读回验证。
+    // 常驻监测节流：两次重启至少间隔 20 秒；修复失败指数退避 30 秒→5 分钟；
+    // 同一失效状态只提示一次；已连接设备名单变化（插上耳机）才提前重试。
+    public enum A1State { Healthy = 0, Empty = 1, Disconnected = 2, OpenFailed = 3, Unknown = 4 }
+    public enum A1Action { None = 0, Repaired = 1, SwitchedBack = 2, NeedsUser = 3, Failed = 4, Throttled = 5 }
+    public class A1Result
+    {
+        public A1State State;
+        public A1Action Action;
+        public string CurrentName = "";
+        public DeviceInfo Candidate;
+        public string Message = "";
+        public bool ShouldNotify;
+        public bool Verified;
+    }
+    public class A1OutputRepairer
+    {
+        public const int MinRestartIntervalSeconds = 20;
+        private DateTime lastAttemptUtc = DateTime.MinValue;
+        private DateTime nextAllowedUtc = DateTime.MinValue;
+        private int failStreak;
+        private string lastSignature = "";
+        private string lastNotifiedKey = "";
+        private string fallbackFrom = ""; // 原来保存的耳机（断开后临时改选，插回自动切回）
+        private string fallbackTo = "";
+        private readonly List<string> blacklist = new List<string>(); // 本次运行失效设备，绝不再自动选
+        public List<string> Blacklist { get { return new List<string>(blacklist); } }
+        public bool IsBlacklisted(string name) { return DeviceMatcher.NameInList(name, blacklist); }
+        private void BlacklistAdd(string name)
+        {
+            if (string.IsNullOrEmpty(name) || IsBlacklisted(name)) return;
+            blacklist.Add(name);
+            Log.Write("A1 失效设备记入本次运行黑名单，不再自动选: " + name);
+        }
+
+        // 健康判定：为空 / 已断开（不在已连接输出端点名单）/ 打开失败
+        // （读回报错、选到虚拟设备、或不在 Voicemeeter 输出枚举里）/ 名单都拿不到时 Unknown 不乱动。
+        public static A1State Evaluate(bool readOk, string current,
+            List<DeviceInfo> outputs, List<string> connectedNames, out string reason)
+        {
+            reason = "";
+            if (!readOk) { reason = "A1 设备读回报错，打开失败"; return A1State.OpenFailed; }
+            if (string.IsNullOrEmpty(current) || current.Trim().Length == 0)
+            { reason = "A1 没有选输出设备"; return A1State.Empty; }
+            if (DeviceMatcher.IsVirtual(current))
+            { reason = "A1 选到了虚拟设备「" + current + "」"; return A1State.OpenFailed; }
+            bool hasConnected = connectedNames != null && connectedNames.Count > 0;
+            bool hasOutputs = outputs != null && outputs.Count > 0;
+            if (!hasConnected && !hasOutputs) { reason = "拿不到已连接设备名单"; return A1State.Unknown; }
+            if (hasConnected && !DeviceMatcher.NameInList(current, connectedNames))
+            { reason = "「" + current + "」已断开，不在已连接输出里"; return A1State.Disconnected; }
+            if (hasOutputs)
+            {
+                var realNames = new List<string>();
+                foreach (DeviceInfo d in DeviceMatcher.RealCandidates(outputs)) realNames.Add(d.Name);
+                if (!DeviceMatcher.NameInList(current, realNames))
+                { reason = "Voicemeeter 打不开「" + current + "」（不在它的输出名单里，可能是采样率不合或被独占）"; return A1State.OpenFailed; }
+            }
+            return A1State.Healthy;
+        }
+
+        private bool TryApply(IVoicemeeterClient vm, DeviceInfo candidate, int waitMs,
+            out bool verified, out string failReason)
+        {
+            verified = false; failReason = "";
+            if (!vm.SetString("Bus[0].Device.wdm", candidate.Name))
+            { failReason = "写入耳机设备失败"; return false; }
+            if (!vm.RestartEngine())
+            { failReason = "重启音频引擎失败"; return false; }
+            if (waitMs > 0) Thread.Sleep(waitMs);
+            string actual = "";
+            for (int i = 0; i < 5; i++)
+            {
+                if (vm.GetString("Bus[0].Device.name", out actual) &&
+                    DeviceMatcher.NamesMatch(actual, candidate.Name))
+                { verified = true; return true; }
+                if (waitMs > 0 && i < 4) Thread.Sleep(250);
+            }
+            failReason = string.IsNullOrEmpty(actual) ? "改选后读回为空" : "改选后读回是「" + actual + "」";
+            return false;
+        }
+
+        private bool Throttled(bool force, DateTime nowUtc, string signature)
+        {
+            if (lastAttemptUtc != DateTime.MinValue &&
+                (nowUtc - lastAttemptUtc).TotalSeconds < MinRestartIntervalSeconds) return true;
+            if (!force && nowUtc < nextAllowedUtc && signature == lastSignature) return true;
+            return false;
+        }
+        private int RegisterFailure(DateTime nowUtc)
+        {
+            failStreak++;
+            int cooldown = Math.Min(300, 30 * (1 << Math.Min(4, failStreak - 1)));
+            nextAllowedUtc = nowUtc.AddSeconds(cooldown);
+            return cooldown;
+        }
+        private static string Signature(A1State state, string current, string candidate, List<string> connectedNames)
+        {
+            var names = connectedNames == null ? new List<string>() : new List<string>(connectedNames);
+            names.Sort(StringComparer.OrdinalIgnoreCase);
+            return (int)state + "|" + (current ?? "") + "|" + (candidate ?? "") + "|" + string.Join(",", names.ToArray());
+        }
+        private static DeviceInfo FindInOutputs(List<DeviceInfo> outputs, string name)
+        {
+            foreach (DeviceInfo d in DeviceMatcher.RealCandidates(outputs ?? new List<DeviceInfo>()))
+                if (DeviceMatcher.NamesMatch(d.Name, name)) return d;
+            return null;
+        }
+
+        // force=用户主动触发（一键配置/切模式/重置），可绕过失败退避但不绕过重启最小间隔。
+        public A1Result Ensure(IVoicemeeterClient vm, List<DeviceInfo> outputs, List<string> connectedNames,
+            Func<string> defaultNameProvider, string savedName, string savedHardwareId,
+            bool force, DateTime nowUtc, int waitMs)
+        {
+            var result = new A1Result();
+            string current;
+            bool readOk = vm.GetString("Bus[0].Device.name", out current);
+            if (!readOk) current = "";
+            result.CurrentName = current ?? "";
+            string reason;
+            result.State = Evaluate(readOk, current, outputs, connectedNames, out reason);
+
+            if (result.State == A1State.Unknown) { result.Action = A1Action.None; return result; }
+
+            if (result.State == A1State.Healthy)
+            {
+                // 原耳机插回：临时改选期间记住的保存设备重新连接且不在黑名单，自动切回一次
+                bool canSwitchBack = fallbackFrom.Length > 0 && fallbackTo.Length > 0 &&
+                    DeviceMatcher.NamesMatch(savedName, fallbackFrom) &&
+                    DeviceMatcher.NamesMatch(current, fallbackTo) &&
+                    !DeviceMatcher.NamesMatch(current, fallbackFrom) &&
+                    !IsBlacklisted(fallbackFrom) &&
+                    (connectedNames == null || connectedNames.Count == 0 ||
+                     DeviceMatcher.NameInList(fallbackFrom, connectedNames));
+                DeviceInfo back = canSwitchBack ? FindInOutputs(outputs, fallbackFrom) : null;
+                if (back != null)
+                {
+                    string sig = "switchback|" + fallbackFrom + "|" + fallbackTo;
+                    if (Throttled(force, nowUtc, sig))
+                    { result.Action = A1Action.Throttled; return result; }
+                    lastAttemptUtc = nowUtc; lastSignature = sig;
+                    bool verified; string failReason;
+                    bool ok = TryApply(vm, back, waitMs, out verified, out failReason);
+                    result.Candidate = back; result.Verified = verified;
+                    if (ok)
+                    {
+                        failStreak = 0; fallbackFrom = ""; fallbackTo = "";
+                        result.Action = A1Action.SwitchedBack; result.ShouldNotify = true;
+                        result.Message = "✔ 原来的耳机「" + back.Name + "」已重新连接，已自动切回并重启音频引擎，读回确认成功。";
+                        Log.Write("A1 自动切回原耳机 " + back.Name);
+                    }
+                    else
+                    {
+                        int cooldown = RegisterFailure(nowUtc);
+                        result.Action = A1Action.Failed; result.ShouldNotify = true;
+                        result.Message = "⚠ 原来的耳机「" + back.Name + "」已重新连接，但自动切回没成功（" + failReason +
+                            "），软件会在 " + cooldown + " 秒后自动重试，也可以点「设备设置」一键配置。";
+                        Log.Write("A1 切回原耳机失败: " + failReason);
+                    }
+                    return result;
+                }
+                if (fallbackTo.Length > 0 && !DeviceMatcher.NamesMatch(current, fallbackTo) &&
+                    !DeviceMatcher.NamesMatch(current, fallbackFrom))
+                { fallbackFrom = ""; fallbackTo = ""; } // 用户已手动改了 A1，不再惦记切回
+                failStreak = 0; lastSignature = ""; lastNotifiedKey = "";
+                result.Action = A1Action.None;
+                return result;
+            }
+
+            // ---- A1 失效：失效的蓝牙/打不开的设备记黑名单，优先改选已连接有线耳机/音箱 ----
+            // 读回报错时拿不到 A1 名字：按保存的耳机判断（A1 通常就是它），蓝牙则黑名单防反复选同一台；
+            // A1 为空不算蓝牙失效，不黑名单（蓝牙-only 用户照常能被选上）。
+            string failedName = !readOk ? (savedName ?? "") : current;
+            DeviceInfo currentDevice = FindInOutputs(outputs, failedName);
+            bool currentBluetooth = DeviceMatcher.IsBluetoothLike(failedName,
+                currentDevice != null ? currentDevice.HardwareId : "");
+            if (!string.IsNullOrEmpty(failedName) &&
+                ((result.State == A1State.OpenFailed && !string.IsNullOrEmpty(current)) || currentBluetooth))
+                BlacklistAdd(failedName);
+
+            string defaultName = defaultNameProvider != null ? (defaultNameProvider() ?? "") : "";
+            var pick = DeviceMatcher.PickConnectedSpeaker(outputs, defaultName, savedName, savedHardwareId,
+                connectedNames, blacklist, true);
+            string signature = Signature(result.State, failedName,
+                pick.Device != null ? pick.Device.Name : "", connectedNames);
+            result.Candidate = pick.Device;
+
+            if (pick.Device == null || pick.NeedsConfirmation)
+            {
+                string head = currentBluetooth
+                    ? "⚠ 蓝牙耳机「" + failedName + "」打不开（可能是采样率不合、被其他软件独占或已断连），本次运行内不再自动选它。"
+                    : "⚠ 耳机输出失效（" + reason + "）。";
+                string tail = pick.Device == null
+                    ? "没找到已连接的有线耳机/音箱，请连上耳机，连好后软件会自动修复，不用去 Voicemeeter 里选 A1。"
+                    : pick.ConfirmationReason + "，确认后软件会自动设好，不用去 Voicemeeter 里选 A1。";
+                if (currentBluetooth && pick.Device != null)
+                    tail += "想继续用这台蓝牙耳机，请重新连接它后点「设备设置」一键配置确认一次。";
+                result.Action = A1Action.NeedsUser;
+                result.Message = head + tail;
+                result.ShouldNotify = signature != lastNotifiedKey;
+                lastNotifiedKey = signature; lastSignature = signature;
+                Log.Write("A1 失效待用户确认 state=" + result.State + " current=" + failedName +
+                          " candidate=" + (pick.Device != null ? pick.Device.Name : "(无)"));
+                return result;
+            }
+
+            if (Throttled(force, nowUtc, signature))
+            { result.Action = A1Action.Throttled; return result; }
+
+            lastAttemptUtc = nowUtc; lastSignature = signature;
+            bool okVerified; string applyFail;
+            bool applied = TryApply(vm, pick.Device, waitMs, out okVerified, out applyFail);
+            result.Verified = okVerified;
+            if (applied)
+            {
+                failStreak = 0;
+                bool candidateIsSaved = DeviceMatcher.NamesMatch(pick.Device.Name, savedName);
+                if (!candidateIsSaved && !string.IsNullOrEmpty(savedName) && !IsBlacklisted(savedName))
+                { fallbackFrom = savedName; fallbackTo = pick.Device.Name; }
+                else { fallbackFrom = ""; fallbackTo = ""; }
+                result.Action = A1Action.Repaired; result.ShouldNotify = true;
+                if (currentBluetooth && !DeviceMatcher.NamesMatch(failedName, pick.Device.Name))
+                    result.Message = "✔ 蓝牙耳机「" + failedName + "」打不开（可能是采样率不合、被其他软件独占或已断连），" +
+                        "已自动改选已连接的「" + pick.Device.Name + "」并重启音频引擎，读回确认成功。" +
+                        "本次运行内不再自动选这台蓝牙耳机；想用它请重新连接后点「设备设置」一键配置确认。";
+                else
+                    result.Message = "✔ 耳机输出已自动修复：原来" +
+                        (string.IsNullOrEmpty(current) ? "没选设备" : "「" + current + "」失效（" + reason + "）") +
+                        "，已改选已连接的「" + pick.Device.Name + "」并重启音频引擎，读回确认成功，不用去 Voicemeeter 里选 A1。" +
+                        (fallbackFrom.Length > 0 ? "原来的耳机插回后会自动切回。" : "");
+                if (!DeviceMatcher.IsHeadphone(pick.Device.Name))
+                    result.Message += "提醒：现在是音箱外放，最好戴耳机防回环。";
+                lastNotifiedKey = signature + "|ok";
+                Log.Write("A1 自动修复成功 " + failedName + " -> " + pick.Device.Name);
+            }
+            else
+            {
+                int cooldown = RegisterFailure(nowUtc);
+                // 改选的蓝牙耳机也打不开：记黑名单，下次重试选下一台，不反复选同一台失效蓝牙；
+                // 有线设备读回不对可能是瞬时问题，不黑名单，退避后重试同一台。
+                if (DeviceMatcher.IsBluetoothLike(pick.Device.Name, pick.Device.HardwareId))
+                    BlacklistAdd(pick.Device.Name);
+                result.Action = A1Action.Failed; result.ShouldNotify = true;
+                result.Message = "⚠ 耳机输出自动修复没成功（" + applyFail + "，已试改选「" + pick.Device.Name +
+                    "」）。软件会在 " + cooldown + " 秒后自动重试；请确认耳机已连接、没被其他软件独占，" +
+                    "也可以点「设备设置」一键配置。不用去 Voicemeeter 里选 A1。";
+                Log.Write("A1 自动修复失败 candidate=" + pick.Device.Name + " reason=" + applyFail +
+                          " cooldown=" + cooldown + "s");
+            }
+            return result;
         }
     }
 }
@@ -1548,9 +1905,9 @@ namespace VoiceModeSwitcher
         }
         private static string FriendlyName(IMMDevice device)
         {
+            IPropertyStore store = null;
             try
             {
-                IPropertyStore store;
                 if (device.OpenPropertyStore(0, out store) != 0) return "";
                 var key = new PROPERTYKEY { fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), pid = 14 };
                 PROPVARIANT value;
@@ -1560,24 +1917,38 @@ namespace VoiceModeSwitcher
                 return "";
             }
             catch { return ""; }
+            finally { if (store != null) Marshal.ReleaseComObject(store); }
         }
         public static List<Endpoint> ListEndpoints(int flow)
         {
             var list = new List<Endpoint>();
+            IMMDeviceEnumerator enumerator = null;
+            IMMDeviceCollection col = null;
             try
             {
-                IMMDeviceCollection col;
-                if (Enumerator().EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, out col) != 0) return list;
+                enumerator = Enumerator();
+                if (enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, out col) != 0) return list;
                 uint count; col.GetCount(out count);
                 for (uint i = 0; i < count; i++)
                 {
-                    IMMDevice dev; string id;
-                    if (col.Item(i, out dev) != 0) continue;
-                    dev.GetId(out id);
-                    list.Add(new Endpoint { Id = id ?? "", FriendlyName = FriendlyName(dev), Flow = flow });
+                    IMMDevice dev = null;
+                    try
+                    {
+                        string id;
+                        if (col.Item(i, out dev) != 0) continue;
+                        dev.GetId(out id);
+                        list.Add(new Endpoint { Id = id ?? "", FriendlyName = FriendlyName(dev), Flow = flow });
+                    }
+                    finally { if (dev != null) Marshal.ReleaseComObject(dev); }
                 }
             }
             catch (Exception ex) { Log.Write("枚举 Windows 端点失败: " + ex.Message); }
+            finally
+            {
+                // 常驻监测每 2.5 秒枚举一次（A1 健康判定），COM 对象必须及时释放防长期泄漏
+                if (col != null) Marshal.ReleaseComObject(col);
+                if (enumerator != null) Marshal.ReleaseComObject(enumerator);
+            }
             return list;
         }
         [ComImport, Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -2352,7 +2723,7 @@ namespace VoiceModeSwitcher
                 string html;
                 using (var client = new WebClient())
                 {
-                    client.Headers.Add("User-Agent", "VoiceModeSwitcher/2.0");
+                    client.Headers.Add("User-Agent", "VoiceModeSwitcher/2.1");
                     html = client.DownloadString(pageUrl);
                 }
                 string zipUrl = ParseOfficialDownloadUrl(html, pattern);
@@ -2373,7 +2744,7 @@ namespace VoiceModeSwitcher
                 Log.Write("下载官方组件 " + label + " 来源=" + zipUrl);
                 using (var client = new WebClient())
                 {
-                    client.Headers.Add("User-Agent", "VoiceModeSwitcher/2.0");
+                    client.Headers.Add("User-Agent", "VoiceModeSwitcher/2.1");
                     client.DownloadFile(zipUrl, zipPath);
                 }
                 string extractDir = Path.Combine(workDir, "extracted");
@@ -2438,6 +2809,58 @@ namespace VoiceModeSwitcher
 
 namespace VoiceModeSwitcher
 {
+
+    // 窗口分辨率适配：可拖拽缩放、打开不超出屏幕工作区（任务栏以上）、记住大小位置。
+    // 纯计算部分可自测；小分辨率/高缩放（125%/150%）下窗口钳制在工作区内，内容靠滚动看全。
+    public static class WindowFit
+    {
+        // 期望尺寸钳制：不小于最小尺寸、不超过工作区（留 8px 边距）；工作区比最小尺寸还小时以工作区为准
+        public static Size FitSize(Size desired, Size minimum, Rectangle work)
+        {
+            int maxW = Math.Max(200, work.Width - 8), maxH = Math.Max(200, work.Height - 8);
+            int w = Math.Min(Math.Max(desired.Width, Math.Min(minimum.Width, maxW)), maxW);
+            int h = Math.Min(Math.Max(desired.Height, Math.Min(minimum.Height, maxH)), maxH);
+            return new Size(w, h);
+        }
+        // 位置钳制：整窗留在工作区内；保存位置失效（换显示器）时拉回可见区
+        public static Point FitLocation(Point loc, Size size, Rectangle work)
+        {
+            int x = Math.Max(work.Left, Math.Min(loc.X, work.Right - size.Width));
+            int y = Math.Max(work.Top, Math.Min(loc.Y, work.Bottom - size.Height));
+            return new Point(x, y);
+        }
+        public static Point CenterLocation(Size size, Rectangle work)
+        {
+            return new Point(work.Left + Math.Max(0, (work.Width - size.Width) / 2),
+                             work.Top + Math.Max(0, (work.Height - size.Height) / 2));
+        }
+        // 打开窗口时调用：可缩放边框 + 适配工作区 + 恢复记住的大小位置（没有就居中）
+        public static void Apply(Form f, Size desiredClient, Size minimumClient,
+                                 int savedX, int savedY, int savedW, int savedH)
+        {
+            f.FormBorderStyle = FormBorderStyle.Sizable;
+            f.MaximizeBox = true;
+            f.MinimizeBox = true;
+            Rectangle work;
+            try { work = Screen.FromControl(f).WorkingArea; }
+            catch { work = Screen.PrimaryScreen.WorkingArea; }
+            // 边框/标题栏占用：客户区期望 + 非客户区差值一起钳制，保证整窗不超出工作区
+            int chromeW = Math.Max(0, f.Width - f.ClientSize.Width);
+            int chromeH = Math.Max(0, f.Height - f.ClientSize.Height);
+            Size want = (savedW > 0 && savedH > 0) ? new Size(savedW, savedH) : desiredClient;
+            Size client = FitSize(want, minimumClient,
+                new Rectangle(work.X, work.Y, work.Width - chromeW, work.Height - chromeH));
+            f.MinimumSize = new Size(Math.Min(minimumClient.Width + chromeW, work.Width),
+                                     Math.Min(minimumClient.Height + chromeH, work.Height));
+            f.MaximumSize = new Size(work.Width, work.Height);
+            f.ClientSize = client;
+            f.StartPosition = FormStartPosition.Manual;
+            f.Location = (savedW > 0 && savedH > 0)
+                ? FitLocation(new Point(savedX, savedY), f.Size, work)
+                : CenterLocation(f.Size, work);
+        }
+    }
+
     // 全窗口统一深色风格（与预览图一致）：深蓝灰底、白字、绿色高亮、圆角大按钮
     public static class UiTheme
     {
@@ -2672,6 +3095,8 @@ namespace VoiceModeSwitcher
         private int lastRoutingMode = -1; // 按软件指派只在模式变化时立即执行，避免拖滑杆反复调用
         // 常驻监测：WhatsApp/Chrome/Edge 打开或开始出声就自动指派，失败自动重试
         private readonly AppAudioRouting.AppMonitor appMonitor = new AppAudioRouting.AppMonitor();
+        // A1 输出失效自动修复（节流/黑名单/切回状态都在修复器里，常驻监测共用一个实例）
+        private readonly A1OutputRepairer a1Repairer = new A1OutputRepairer();
         private System.Windows.Forms.Timer monitorTimer;
         private NotifyIcon trayIcon;
         private ToolStripMenuItem trayAutoStartItem;
@@ -2689,12 +3114,13 @@ namespace VoiceModeSwitcher
             this.vm = vm; this.cfg = cfg;
             Text = "一键声音模式";
             ClientSize = new Size(640, 872);
-            MinimumSize = new Size(640, 872);
+            AutoScroll = true; // 小分辨率/高缩放下窗口缩到工作区内，内容滚动看全
+            AutoScrollMinSize = new Size(640, 900);
             BackColor = Bg;
             ForeColor = Color.White;
             Font = new Font("Microsoft YaHei UI", 11f);
-            StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.Dpi;
+            WindowFit.Apply(this, new Size(640, 872), new Size(420, 480), cfg.MainWinX, cfg.MainWinY, cfg.MainWinW, cfg.MainWinH);
 
             Controls.Add(new Label { Text = "一键声音模式", Location = new Point(28, 18), AutoSize = true, Font = new Font("Microsoft YaHei UI", 24f, FontStyle.Bold), ForeColor = Color.White });
             Controls.Add(new Label { Text = "点一个模式，声音自动切换好", Location = new Point(30, 66), AutoSize = true, Font = new Font("Microsoft YaHei UI", 12f), ForeColor = Muted });
@@ -2774,12 +3200,13 @@ namespace VoiceModeSwitcher
                 else if (!cfg.WizardDone)
                     OpenWizard();
                 else
-                    SaveAndApply();
+                    SaveAndApply(true);
             };
             FormClosing += (s, e) =>
             {
                 if (!exiting)
                 {
+                    RememberMainBounds();
                     // 点 X 只收进托盘，常驻自动指派继续工作；真正退出走托盘右键「退出」
                     e.Cancel = true;
                     HideToTray(true);
@@ -2795,8 +3222,18 @@ namespace VoiceModeSwitcher
             {
                 if (WindowState == FormWindowState.Minimized) HideToTray(true);
             };
+            ResizeEnd += (s, e) => RememberMainBounds();
+            Move += (s, e) => { if (WindowState == FormWindowState.Normal && Visible) RememberMainBounds(false); };
         }
 
+        private void RememberMainBounds() { RememberMainBounds(true); }
+        private void RememberMainBounds(bool save)
+        {
+            if (WindowState != FormWindowState.Normal) return;
+            cfg.MainWinX = Location.X; cfg.MainWinY = Location.Y;
+            cfg.MainWinW = ClientSize.Width; cfg.MainWinH = ClientSize.Height;
+            if (save) cfg.Save();
+        }
         private void AddControlCard(string title, string hint, ref int y, out ToggleSwitch toggle, out GainSlider slider, out Label hintLabel)
         {
             var panel = new Panel { Location = new Point(28, y), Size = new Size(584, 104), BackColor = Card };
@@ -2833,7 +3270,7 @@ namespace VoiceModeSwitcher
             if (ok)
             {
                 var t = new System.Windows.Forms.Timer { Interval = 2200 };
-                t.Tick += (s, e) => { t.Stop(); SaveAndApply(); };
+                t.Tick += (s, e) => { t.Stop(); SaveAndApply(true, true); };
                 t.Start();
             }
         }
@@ -2859,7 +3296,38 @@ namespace VoiceModeSwitcher
         {
             cfg.Mode = mode;
             RefreshUi();
-            SaveAndApply();
+            SaveAndApply(true, true); // 切模式时先查 A1，失效自动修复再应用模式
+        }
+
+        // A1 健康检测+自动修复：枚举已连接输出端点与 Voicemeeter 输出，失效自动改选/重启/读回。
+        // 返回修复结果（健康/节流时 Message 为空）；cfg 没保存过耳机时把修复选中的存下来。
+        private A1Result CheckA1(bool force)
+        {
+            if (!vm.Available) return null;
+            var outputs = vm.OutputDevices();
+            var connected = new List<string>();
+            foreach (CoreAudio.Endpoint e in CoreAudio.ListEndpoints(CoreAudio.ERender))
+                connected.Add(e.FriendlyName);
+            A1Result r = a1Repairer.Ensure(vm, outputs, connected,
+                () => { var ep = CoreAudio.DefaultEndpoint(CoreAudio.ERender); return ep != null ? ep.FriendlyName : ""; },
+                cfg.SpeakerName, cfg.SpeakerHardwareId, force, DateTime.UtcNow, 1500);
+            if (r != null && r.Action != A1Action.None && r.Action != A1Action.Throttled)
+                Log.Write("A1 检测 state=" + r.State + " action=" + r.Action + " current=" + r.CurrentName +
+                          " candidate=" + (r.Candidate != null ? r.Candidate.Name : "(无)"));
+            if (r != null && (r.Action == A1Action.Repaired || r.Action == A1Action.SwitchedBack) &&
+                string.IsNullOrEmpty(cfg.SpeakerName) && r.Candidate != null)
+            {
+                cfg.SpeakerName = r.Candidate.Name;
+                cfg.SpeakerHardwareId = r.Candidate.HardwareId;
+                cfg.Save();
+                RefreshUi();
+            }
+            return r;
+        }
+        private static StatusLevel A1Level(A1Result r)
+        {
+            return r.Action == A1Action.Repaired || r.Action == A1Action.SwitchedBack
+                ? StatusLevel.Success : StatusLevel.Warning;
         }
         private void RefreshUi()
         {
@@ -2883,7 +3351,9 @@ namespace VoiceModeSwitcher
                                "　·　耳机：" + (string.IsNullOrEmpty(cfg.SpeakerName) ? "未设置" : cfg.SpeakerName);
             updating = false;
         }
-        private void SaveAndApply()
+        private void SaveAndApply() { SaveAndApply(false, false); }
+        private void SaveAndApply(bool checkA1) { SaveAndApply(checkA1, false); }
+        private void SaveAndApply(bool checkA1, bool forceA1)
         {
             cfg.Save();
             RefreshUi();
@@ -2892,6 +3362,10 @@ namespace VoiceModeSwitcher
                 SetStatus("还没连上 Voicemeeter：" + vm.LastError, true);
                 return;
             }
+            // A1 先修复（可能重启引擎），再应用模式参数，整套状态不残留
+            A1Result a1 = checkA1 ? CheckA1(forceA1) : null;
+            string a1Note = a1 != null && a1.ShouldNotify ? a1.Message : "";
+            bool a1Warn = a1 != null && a1.ShouldNotify && A1Level(a1) == StatusLevel.Warning;
             var controls = cfg.ToControls();
             List<string> failed = ModeApplier.Apply(vm, cfg.Mode, controls);
             string muteNote = "";
@@ -2911,7 +3385,7 @@ namespace VoiceModeSwitcher
             if ((int)cfg.Mode != lastRoutingMode)
             {
                 lastRoutingMode = (int)cfg.Mode;
-                AppAudioRouting.TickResult tick = MonitorTick();
+                AppAudioRouting.TickResult tick = MonitorTick(false); // A1 上面已查过，不重复枚举
                 var notes = new List<string>();
                 foreach (AppAudioRouting.GroupState gs in tick.Groups)
                 {
@@ -2925,8 +3399,9 @@ namespace VoiceModeSwitcher
                 if (notes.Count > 0) routingNote = "（" + string.Join("；", notes.ToArray()) + "）";
             }
             if (failed.Count == 0)
-                SetStatus("✔ 已切换到" + ModeLogic.ModeName(cfg.Mode) + "，" + ModeLogic.Describe(cfg.Mode, controls) + muteNote + routingNote,
-                    routingFailed || muteNote.Length > 0 ? StatusLevel.Warning : StatusLevel.Success);
+                SetStatus((a1Note.Length > 0 ? a1Note + " " : "") +
+                    "✔ 已切换到" + ModeLogic.ModeName(cfg.Mode) + "，" + ModeLogic.Describe(cfg.Mode, controls) + muteNote + routingNote,
+                    routingFailed || muteNote.Length > 0 || a1Warn ? StatusLevel.Warning : StatusLevel.Success);
             else
             {
                 SetStatus("有 " + failed.Count + " 项没生效：" + string.Join("；", failed.ToArray()) + "。点「声音异常？点此重置」后重试。", true);
@@ -2963,7 +3438,7 @@ namespace VoiceModeSwitcher
             int height = Math.Max(statusBaseHeight, Math.Min(measured.Height + 16, 150));
             statusPanel.Height = height;
             deviceLabel.Location = new Point(28, statusBaseY + height + 12);
-            ClientSize = new Size(ClientSize.Width, formBaseHeight + (height - statusBaseHeight));
+            AutoScrollMinSize = new Size(640, formBaseHeight + (height - statusBaseHeight) + 28);
         }
 
         // ---- 托盘常驻 + 开机自启 + 应用监测 ----
@@ -3049,7 +3524,8 @@ namespace VoiceModeSwitcher
         }
         // 一轮监测：枚举应用进程 -> 有未指派的才枚举音频会话 -> 状态机指派/重试。
         // SpeechTranslate 刚打开时也立刻按当前模式静音/解除，整套状态不残留。
-        private AppAudioRouting.TickResult MonitorTick()
+        private AppAudioRouting.TickResult MonitorTick() { return MonitorTick(true); }
+        private AppAudioRouting.TickResult MonitorTick(bool checkA1)
         {
             bool translatorRunning;
             var pidsByGroup = AppAudioRouting.CollectAppPids(out translatorRunning);
@@ -3075,6 +3551,20 @@ namespace VoiceModeSwitcher
                 if (Visible)
                     SetStatus(ev, ev.StartsWith("⚠") ? StatusLevel.Warning : StatusLevel.Success);
             }
+            // A1 输出失效常驻检测：修复器内节流/退避/只提示一次，不会每 2.5 秒反复重启引擎
+            if (checkA1 && vm.Available)
+            {
+                A1Result a1 = CheckA1(false);
+                if (a1 != null && a1.ShouldNotify)
+                {
+                    if (Visible) SetStatus(a1.Message, A1Level(a1));
+                    else if ((a1.Action == A1Action.NeedsUser || a1.Action == A1Action.Failed) && trayIcon != null)
+                    {
+                        try { trayIcon.ShowBalloonTip(5000, "一键声音模式", a1.Message, ToolTipIcon.Warning); }
+                        catch { }
+                    }
+                }
+            }
             return tick;
         }
         private void OpenWizard() { OpenWizard(false); }
@@ -3083,7 +3573,7 @@ namespace VoiceModeSwitcher
             using (var wiz = new WizardForm(vm, cfg, resumeConfigure)) wiz.ShowDialog(this);
             RefreshUi();
             lastRoutingMode = -1; // 向导后重新指派一次（WhatsApp/浏览器可能刚打开）
-            if (vm.Available && cfg.WizardDone) SaveAndApply();
+            if (vm.Available && cfg.WizardDone) SaveAndApply(true);
             else if (!vm.Available) SetStatus("还没连上 Voicemeeter：" + vm.LastError, true);
         }
     }
@@ -3098,9 +3588,8 @@ namespace VoiceModeSwitcher
             this.vm = vm;
             Text = "使用清单（只设一次）";
             ClientSize = new Size(660, 640);
-            MinimumSize = new Size(560, 520);
-            StartPosition = FormStartPosition.CenterParent;
             UiTheme.StyleForm(this);
+            WindowFit.Apply(this, new Size(660, 640), new Size(420, 440), 0, 0, 0, 0);
 
             var layout = UiTheme.MakeColumnLayout();
             Controls.Add(layout);
@@ -3176,6 +3665,7 @@ namespace VoiceModeSwitcher
         private bool pendingDeviceConfirmation;
         private string pendingMicName = "", pendingSpeakerName = "";
         private readonly bool resumeConfigure;
+        private readonly A1OutputRepairer a1Repairer = new A1OutputRepairer();
 
         public WizardForm(IVoicemeeterClient vm, AppConfig cfg) : this(vm, cfg, false) { }
         public WizardForm(IVoicemeeterClient vm, AppConfig cfg, bool resumeConfigure)
@@ -3183,9 +3673,11 @@ namespace VoiceModeSwitcher
             this.vm = vm; this.cfg = cfg; this.resumeConfigure = resumeConfigure;
             Text = "设备设置（只设一次）";
             ClientSize = new Size(700, 820);
-            MinimumSize = new Size(600, 640);
-            StartPosition = FormStartPosition.CenterParent;
             UiTheme.StyleForm(this);
+            WindowFit.Apply(this, new Size(700, 820), new Size(440, 480), cfg.WizardWinX, cfg.WizardWinY, cfg.WizardWinW, cfg.WizardWinH);
+            ResizeEnd += (s, e) => RememberWizardBounds();
+            Move += (s, e) => { if (WindowState == FormWindowState.Normal && Visible) RememberWizardBounds(false); };
+            FormClosing += (s, e) => RememberWizardBounds();
 
             var layout = UiTheme.MakeColumnLayout();
             Controls.Add(layout);
@@ -3337,7 +3829,7 @@ namespace VoiceModeSwitcher
         {
             try
             {
-                Log.Write("用户导出诊断日志 v2.0");
+                Log.Write("用户导出诊断日志 v2.1");
                 string path = Log.LogPath;
                 if (string.IsNullOrEmpty(path) || !File.Exists(path))
                 {
@@ -3689,6 +4181,14 @@ namespace VoiceModeSwitcher
         }
 
         // 一键配置：检测评分选设备（拿不准先确认） -> 基础设置 -> 系统默认 -> 绑定 SpeechTranslate -> 切翻译模式
+        private void RememberWizardBounds() { RememberWizardBounds(true); }
+        private void RememberWizardBounds(bool save)
+        {
+            if (WindowState != FormWindowState.Normal) return;
+            cfg.WizardWinX = Location.X; cfg.WizardWinY = Location.Y;
+            cfg.WizardWinW = ClientSize.Width; cfg.WizardWinH = ClientSize.Height;
+            if (save) cfg.Save();
+        }
         private void OneClickConfigure()
         {
             var lines = new List<string>();
@@ -3755,6 +4255,15 @@ namespace VoiceModeSwitcher
                       "；桌面 WhatsApp " + (whatsappRunning ? "✔运行中" : "未运行") +
                       "；Chrome/Edge " + (browserRunning ? "✔运行中" : "未运行"));
             lines.Add("检测到麦克风 " + micCandidates.Count + " 台、耳机/音箱 " + speakerCandidates.Count + " 台");
+            // A1 失效预检：为空/断开/打不开（含蓝牙耳机采样率/独占）先明说，一键配置自动改选修复
+            string a1Current; bool a1ReadOk = vm.GetString("Bus[0].Device.name", out a1Current);
+            string a1Reason;
+            A1State a1State = A1OutputRepairer.Evaluate(a1ReadOk, a1Current, outputs,
+                ActiveEndpointNames(CoreAudio.ERender), out a1Reason);
+            bool a1WasBroken = a1State != A1State.Healthy && a1State != A1State.Unknown;
+            if (a1WasBroken)
+                lines.Add("⚠ 检测到耳机输出失效（" + a1Reason + "），一键配置会自动改选已连接的耳机/音箱、" +
+                          "重启音频引擎并读回验证，不用去 Voicemeeter 里选 A1。");
             if (!vcheck.Line1) allOk = false;
             var pair = SelectCurrentPair();
             DeviceInfo mic = pair.Mic;
@@ -3836,6 +4345,31 @@ namespace VoiceModeSwitcher
             }
             lines.Add((baseOk ? "✔ " : "✘ ") + baseMsg);
             if (!baseOk) allOk = false;
+
+            // A1 复检：基础设置后仍失效（选的耳机已断开/蓝牙打不开等）立刻自动修复改选
+            {
+                string nowCurrent; bool nowReadOk = vm.GetString("Bus[0].Device.name", out nowCurrent);
+                string nowReason;
+                A1State nowState = A1OutputRepairer.Evaluate(nowReadOk, nowCurrent, vm.OutputDevices(),
+                    ActiveEndpointNames(CoreAudio.ERender), out nowReason);
+                if (nowState != A1State.Healthy && nowState != A1State.Unknown)
+                {
+                    A1Result a1 = a1Repairer.Ensure(vm, vm.OutputDevices(),
+                        ActiveEndpointNames(CoreAudio.ERender),
+                        () => DefaultName(CoreAudio.ERender),
+                        speaker.Name, speaker.HardwareId, true, DateTime.UtcNow, 1500);
+                    if (a1.Message.Length > 0) lines.Add(a1.Message);
+                    if ((a1.Action == A1Action.Repaired || a1.Action == A1Action.SwitchedBack) && a1.Candidate != null)
+                    {
+                        speaker = a1.Candidate;
+                        cfg.SpeakerName = speaker.Name; cfg.SpeakerHardwareId = speaker.HardwareId; cfg.Save();
+                        SelectCombo(speakerCombo, speakerCandidates, speaker);
+                    }
+                    else allOk = false;
+                }
+                else if (a1WasBroken)
+                    lines.Add("✔ 耳机输出已修复并读回确认：" + nowCurrent);
+            }
 
             string defaultsMsg;
             bool defaultsOk = SetWindowsDefaultsInternal(out defaultsMsg);
@@ -6278,6 +6812,176 @@ namespace VoiceModeSwitcher
                 Check(DeviceTest.DecideMicTest("耳麦麦克风", peaksNone) == "no-signal", "v20麦克风实测无信号明说");
             }
 
+
+            // ---- v2.1 A1 输出失效自动修复（空/断开/打不开/蓝牙黑名单/节流/切回）----
+            {
+                Func<string, string, DeviceInfo> outDev = (name, hid) =>
+                    new DeviceInfo { Name = name, HardwareId = hid, Type = 3, IsInput = false };
+                var wired = outDev("耳机 (USB Headset)", "A1-W");
+                var oldWired = outDev("耳机 (Old USB Headset)", "A1-OLD");
+                var bt = outDev("耳机 (JLab GO Pop+)", "A1-BT");
+                var spk = outDev("扬声器 (Realtek Audio)", "A1-SPK");
+                var disp = outDev("CQ27G2S (NVIDIA High Definition Audio)", "A1-DISP");
+                var virt = outDev("Voicemeeter Input (VB-Audio Voicemeeter VAIO)", "A1-VIN");
+                DateTime t0 = new DateTime(2026, 12, 8, 12, 0, 0, DateTimeKind.Utc);
+                Func<A1OutputRepairer, MockVoicemeeterClient, List<DeviceInfo>, List<string>, string, DateTime, A1Result> ensure =
+                    (rep, m, outs, conn, saved, now) =>
+                        rep.Ensure(m, outs, conn, () => "", saved, "", false, now, 0);
+                Func<MockVoicemeeterClient, string, MockVoicemeeterClient> setA1 = (m, name) =>
+                { m.Strings["Bus[0].Device.name"] = name; return m; };
+
+                // 健康判定四态
+                string evalReason;
+                Check(A1OutputRepairer.Evaluate(true, "", new List<DeviceInfo> { wired },
+                    new List<string> { wired.Name }, out evalReason) == A1State.Empty, "v21A1为空判定");
+                Check(A1OutputRepairer.Evaluate(true, oldWired.Name, new List<DeviceInfo> { wired },
+                    new List<string> { wired.Name }, out evalReason) == A1State.Disconnected, "v21A1断开判定");
+                Check(A1OutputRepairer.Evaluate(false, "", new List<DeviceInfo> { wired },
+                    new List<string> { wired.Name }, out evalReason) == A1State.OpenFailed, "v21A1读回报错判定打开失败");
+                Check(A1OutputRepairer.Evaluate(true, wired.Name, new List<DeviceInfo> { wired },
+                    new List<string> { wired.Name }, out evalReason) == A1State.Healthy, "v21A1正常判定");
+                Check(DeviceMatcher.IsBluetoothLike(bt.Name, bt.HardwareId) &&
+                      !DeviceMatcher.IsBluetoothLike(wired.Name, wired.HardwareId), "v21蓝牙耳机识别JLab");
+
+                // A1 为空 -> 自动改选已连接有线耳机（避开显示器音箱/虚拟），重启+读回验证
+                var mockEmpty = setA1(new MockVoicemeeterClient(), "");
+                var rEmpty = ensure(new A1OutputRepairer(), mockEmpty,
+                    new List<DeviceInfo> { disp, wired, virt },
+                    new List<string> { disp.Name, wired.Name, virt.Name }, "", t0);
+                string rbEmpty; mockEmpty.GetString("Bus[0].Device.name", out rbEmpty);
+                Check(rEmpty.Action == A1Action.Repaired && rEmpty.Candidate.Name == wired.Name &&
+                      rEmpty.Verified && rbEmpty == wired.Name && mockEmpty.RestartCount == 1 &&
+                      rEmpty.Message.Contains("已自动修复"), "v21A1为空自动改选读回验证");
+
+                // A1 断开 -> 改选已连接耳机；原耳机插回 -> 自动切回
+                var repDisc = new A1OutputRepairer();
+                var mockDisc = setA1(new MockVoicemeeterClient(), oldWired.Name);
+                var rDisc = ensure(repDisc, mockDisc,
+                    new List<DeviceInfo> { spk, wired }, new List<string> { spk.Name, wired.Name },
+                    oldWired.Name, t0);
+                Check(rDisc.Action == A1Action.Repaired && rDisc.Candidate.Name == wired.Name &&
+                      mockDisc.RestartCount == 1, "v21A1断开自动改选");
+                var rBack = ensure(repDisc, mockDisc,
+                    new List<DeviceInfo> { spk, wired, oldWired },
+                    new List<string> { spk.Name, wired.Name, oldWired.Name },
+                    oldWired.Name, t0.AddSeconds(30));
+                string rbBack; mockDisc.GetString("Bus[0].Device.name", out rbBack);
+                Check(rBack.Action == A1Action.SwitchedBack && rbBack == oldWired.Name &&
+                      mockDisc.RestartCount == 2, "v21原耳机插回自动切回");
+
+                // A1 正常 -> 不动作、不重启
+                var mockOk = setA1(new MockVoicemeeterClient(), wired.Name);
+                var rOk = ensure(new A1OutputRepairer(), mockOk,
+                    new List<DeviceInfo> { wired, spk }, new List<string> { wired.Name, spk.Name },
+                    wired.Name, t0);
+                Check(rOk.Action == A1Action.None && mockOk.RestartCount == 0 &&
+                      mockOk.Strings["Bus[0].Device.name"] == wired.Name, "v21A1正常不动作");
+
+                // 蓝牙耳机打不开（读回报错，保存设备即蓝牙）-> 黑名单+改选有线，提示蓝牙问题
+                var repBt = new A1OutputRepairer();
+                var mockBt = setA1(new MockVoicemeeterClient(), bt.Name);
+                mockBt.FailBusReadCount = 1;
+                var rBt = ensure(repBt, mockBt,
+                    new List<DeviceInfo> { bt, wired, spk },
+                    new List<string> { bt.Name, wired.Name, spk.Name }, bt.Name, t0);
+                Check(rBt.Action == A1Action.Repaired && rBt.Candidate.Name == wired.Name &&
+                      repBt.IsBlacklisted(bt.Name) && rBt.Message.Contains("蓝牙耳机") &&
+                      rBt.Message.Contains("不再自动选"), "v21蓝牙打不开黑名单改选有线");
+
+                // 蓝牙断连 -> 改选有线；蓝牙重连也不自动切回（黑名单）
+                var repBtDisc = new A1OutputRepairer();
+                var mockBtDisc = setA1(new MockVoicemeeterClient(), bt.Name);
+                var rBtDisc = ensure(repBtDisc, mockBtDisc,
+                    new List<DeviceInfo> { bt, wired, spk },
+                    new List<string> { wired.Name, spk.Name }, bt.Name, t0);
+                Check(rBtDisc.Action == A1Action.Repaired && rBtDisc.Candidate.Name == wired.Name &&
+                      repBtDisc.IsBlacklisted(bt.Name), "v21蓝牙断连改选有线");
+                var rBtBack = ensure(repBtDisc, mockBtDisc,
+                    new List<DeviceInfo> { bt, wired, spk },
+                    new List<string> { bt.Name, wired.Name, spk.Name }, bt.Name, t0.AddSeconds(30));
+                Check(rBtBack.Action == A1Action.None && mockBtDisc.RestartCount == 1,
+                    "v21失效蓝牙重连不自动切回");
+
+                // 只剩失效蓝牙+显示器音箱 -> 不硬选、不重启、只提示一次
+                var repOnly = new A1OutputRepairer();
+                var mockOnly = setA1(new MockVoicemeeterClient(), bt.Name);
+                var rOnly1 = ensure(repOnly, mockOnly,
+                    new List<DeviceInfo> { bt, disp }, new List<string> { disp.Name }, bt.Name, t0);
+                var rOnly2 = ensure(repOnly, mockOnly,
+                    new List<DeviceInfo> { bt, disp }, new List<string> { disp.Name },
+                    bt.Name, t0.AddSeconds(3));
+                Check(rOnly1.Action == A1Action.NeedsUser && rOnly1.ShouldNotify &&
+                      rOnly1.Message.Contains("蓝牙耳机") && rOnly1.Message.Contains("连上耳机") &&
+                      !rOnly2.ShouldNotify && mockOnly.RestartCount == 0,
+                    "v21只剩失效蓝牙提示连有线且只提示一次");
+
+                // 两台同分有线耳机拿不准 -> 需用户确认，不硬选不重启
+                var twinA = outDev("耳机 (USB Headset A)", "A1-TA");
+                var twinB = outDev("耳机 (USB Headset B)", "A1-TB");
+                var mockTwin = setA1(new MockVoicemeeterClient(), "");
+                var rTwin = ensure(new A1OutputRepairer(), mockTwin,
+                    new List<DeviceInfo> { twinA, twinB },
+                    new List<string> { twinA.Name, twinB.Name }, "", t0);
+                Check(rTwin.Action == A1Action.NeedsUser && mockTwin.RestartCount == 0,
+                    "v21评分接近需确认不硬选");
+
+                // 修复失败节流：读回不对 -> 失败；2.5 秒后监测轮不重试不重启；退避后才重试
+                var repFail = new A1OutputRepairer();
+                var mockFail = setA1(new MockVoicemeeterClient(), "");
+                mockFail.BusReadbackOverride = "别的设备 (XXX)";
+                var rFail1 = ensure(repFail, mockFail,
+                    new List<DeviceInfo> { wired }, new List<string> { wired.Name }, "", t0);
+                var rFail2 = ensure(repFail, mockFail,
+                    new List<DeviceInfo> { wired }, new List<string> { wired.Name }, "",
+                    t0.AddSeconds(3));
+                var rFail3 = ensure(repFail, mockFail,
+                    new List<DeviceInfo> { wired }, new List<string> { wired.Name }, "",
+                    t0.AddSeconds(31));
+                Check(rFail1.Action == A1Action.Failed && !rFail1.Verified &&
+                      rFail2.Action == A1Action.Throttled && rFail3.Action == A1Action.Failed &&
+                      mockFail.RestartCount == 2, "v21修复失败节流退避不反复重启");
+
+                // 修复选设备优先有线；只有蓝牙且 A1 为空（非失效）照常选蓝牙，不误黑名单
+                var mockPrefer = setA1(new MockVoicemeeterClient(), "");
+                var rPrefer = ensure(new A1OutputRepairer(), mockPrefer,
+                    new List<DeviceInfo> { bt, wired }, new List<string> { bt.Name, wired.Name }, "", t0);
+                Check(rPrefer.Action == A1Action.Repaired && rPrefer.Candidate.Name == wired.Name,
+                    "v21修复优先有线耳机");
+                var repBtOnly = new A1OutputRepairer();
+                var mockBtOnly = setA1(new MockVoicemeeterClient(), "");
+                var rBtOnly = ensure(repBtOnly, mockBtOnly,
+                    new List<DeviceInfo> { bt }, new List<string> { bt.Name }, "", t0);
+                Check(rBtOnly.Action == A1Action.Repaired && rBtOnly.Candidate.Name == bt.Name &&
+                      !repBtOnly.IsBlacklisted(bt.Name), "v21只有蓝牙且未失效照常选");
+            }
+
+            // ---- v2.2 窗口分辨率适配 ----
+            {
+                var work1080 = new Rectangle(0, 0, 1920, 1040);
+                var fitBig = WindowFit.FitSize(new Size(640, 872), new Size(420, 480), work1080);
+                Check(fitBig.Width == 640 && fitBig.Height == 872, "v22大屏保持设计尺寸");
+                var workSmall = new Rectangle(0, 0, 1024, 680); // 小分辨率/任务栏占高
+                var fitSmall = WindowFit.FitSize(new Size(640, 872), new Size(420, 480), workSmall);
+                Check(fitSmall.Width == 640 && fitSmall.Height == 672, "v22小屏高度钳制在工作区内");
+                var work150 = new Rectangle(0, 0, 1280, 680); // 1920x1080@150% 逻辑工作区约1280x680
+                var fit150 = WindowFit.FitSize(new Size(960, 1308), new Size(420, 480), work150);
+                Check(fit150.Width == 960 && fit150.Height == 672, "v22高缩放150%不超出工作区");
+                var fitTiny = WindowFit.FitSize(new Size(640, 872), new Size(420, 480), new Rectangle(0, 0, 400, 400));
+                Check(fitTiny.Width == 392 && fitTiny.Height == 392, "v22工作区比最小尺寸还小时以工作区为准");
+                var locOff = WindowFit.FitLocation(new Point(5000, 5000), new Size(640, 672), workSmall);
+                Check(locOff.X == 384 && locOff.Y == 8, "v22记住的位置失效拉回可见区");
+                var locCenter = WindowFit.CenterLocation(new Size(640, 672), workSmall);
+                Check(locCenter.X == 192 && locCenter.Y == 4, "v22无保存位置时居中");
+                string tmpWin = Path.Combine(Path.GetTempPath(), "vms-selftest-win-" + Guid.NewGuid().ToString("N") + ".ini");
+                var cfgWin = new AppConfig { MainWinX = 10, MainWinY = 20, MainWinW = 500, MainWinH = 600,
+                    WizardWinX = 30, WizardWinY = 40, WizardWinW = 560, WizardWinH = 640 };
+                cfgWin.SaveTo(tmpWin);
+                var loadedWin = AppConfig.LoadFrom(tmpWin);
+                Check(loadedWin.MainWinW == 500 && loadedWin.MainWinH == 600 &&
+                      loadedWin.WizardWinW == 560 && loadedWin.WizardWinH == 640, "v22窗口大小位置配置存取");
+                try { File.Delete(tmpWin); } catch { }
+            }
+
             Console.WriteLine(failures == 0 ? "SELFTEST ALL PASS" : "SELFTEST FAILURES=" + failures);
             return failures == 0 ? 0 : 1;
         }
@@ -6308,16 +7012,19 @@ namespace VoiceModeSwitcher
             var vm = new VoicemeeterClient();
             bool connected = vm.Connect();
             Log.Write("启动 connected=" + connected + " type=" + vm.VoicemeeterType + " err=" + vm.LastError);
-            // 设备匹配自检：配置里的麦/耳机还在不在，不在则强制向导重选
+            // 设备匹配自检：麦克风不在强制向导重选；耳机不在不弹向导，
+            // A1 自动修复会改选已连接耳机/音箱（原耳机插回自动切回），托盘常驻不打扰。
             if (connected && cfg.WizardDone)
             {
                 bool micOk = DeviceMatcher.Match(vm.InputDevices(), cfg.MicName, cfg.MicHardwareId) != null;
                 bool spkOk = DeviceMatcher.Match(vm.OutputDevices(), cfg.SpeakerName, cfg.SpeakerHardwareId) != null;
-                if (!micOk || !spkOk)
+                if (!micOk)
                 {
-                    Log.Write("已保存设备找不到了 micOk=" + micOk + " spkOk=" + spkOk + "，重新向导");
+                    Log.Write("已保存麦克风找不到了，重新向导");
                     cfg.WizardDone = false;
                 }
+                else if (!spkOk)
+                    Log.Write("已保存耳机不在，A1 自动修复将改选已连接设备，不弹向导");
             }
             using (var form = new MainForm(vm, cfg, startInTray))
             {
