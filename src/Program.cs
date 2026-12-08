@@ -1,4 +1,4 @@
-// 一键声音模式 v2.6（自动更新：GitHub 清单检查 + SHA256 校验 + 备份替换失败回滚） — Voicemeeter Banana 双模式切换（翻译 / 正常）
+// 一键声音模式 v2.7（回退修复：核心路由指派回 v2.4 已验证行为 + 耳机硬优先于外放 + 禁用设备默认关；保留双模式/自动更新/Logo/等比例自适应） — Voicemeeter Banana 双模式切换（翻译 / 正常）
 // C# WinForms, .NET Framework, 零第三方依赖。Remote API / CoreAudio 全部手写互操作。
 using System;
 using System.Collections.Generic;
@@ -436,7 +436,11 @@ namespace VoiceModeSwitcher
             if (n.Contains("bluetooth") || n.Contains("蓝牙") || n.Contains("hands-free") || n.Contains("hands free"))
             { r.Score += 10; r.Reasons.Add("蓝牙耳机"); }
             if (d.Type == 3) { r.Score += 5; r.Reasons.Add("WDM 驱动"); }
-            if (IsDisplaySpeaker(d.Name)) { r.Score -= 1000; r.Reasons.Add("显示器/HDMI 音箱，排除优先"); }
+            if (IsDisplaySpeaker(d.Name)) { r.Score -= 3000; r.Reasons.Add("显示器/HDMI 音箱，排除优先"); }
+            // v2.7 回退修复：外放音箱（笔记本 Speaker 等）绝不排在已连接耳机前面，
+            // 哪怕它以前确认过或是系统默认；只有外放可选时才兜底并警告回音。
+            if (!IsHeadphone(d.Name) && !IsDisplaySpeaker(d.Name))
+            { r.Score -= 2000; r.Reasons.Add("外放音箱会回环，耳机优先、只作最后兜底"); }
             if (activeNames != null && activeNames.Count > 0)
             {
                 if (IsActiveEndpoint(d, activeNames)) { r.Score += 15; r.Reasons.Add("已连接"); }
@@ -1199,24 +1203,36 @@ namespace VoiceModeSwitcher
             out CoreAudio.Endpoint vin, out CoreAudio.Endpoint b1)
         {
             aux = vin = b1 = null;
+            // v2.7：先按友好名精确匹配（Voicemeeter AUX Input / Voicemeeter Input / Out B1），
+            // 精确名找不到才退宽松 MatchText；先到先得不被后来的同类端点覆盖，
+            // 绝不把 AUX 解析成 Input（对方声音进错路、不进翻译软件）。
             foreach (var e in render ?? new List<CoreAudio.Endpoint>())
             {
-                if (EndpointMatchesTarget(e.MatchText, EndpointTarget.Aux)) aux = e;
-                else if (EndpointMatchesTarget(e.MatchText, EndpointTarget.VoicemeeterInput)) vin = e;
+                string f = (e.FriendlyName ?? "").ToLowerInvariant();
+                if (aux == null && f.Contains("voicemeeter aux input")) aux = e;
+                else if (vin == null && f.Contains("voicemeeter input") && !f.Contains("aux")) vin = e;
             }
             foreach (var e in capture ?? new List<CoreAudio.Endpoint>())
-                if (EndpointMatchesTarget(e.MatchText, EndpointTarget.OutB1)) b1 = e;
+            {
+                string f = (e.FriendlyName ?? "").ToLowerInvariant();
+                if (b1 == null && f.Contains("voicemeeter out b1")) b1 = e;
+            }
+            foreach (var e in render ?? new List<CoreAudio.Endpoint>())
+            {
+                if (aux == null && EndpointMatchesTarget(e.MatchText, EndpointTarget.Aux)) aux = e;
+                else if (vin == null && EndpointMatchesTarget(e.MatchText, EndpointTarget.VoicemeeterInput)) vin = e;
+            }
+            foreach (var e in capture ?? new List<CoreAudio.Endpoint>())
+                if (b1 == null && EndpointMatchesTarget(e.MatchText, EndpointTarget.OutB1)) b1 = e;
             return aux != null && vin != null && b1 != null;
         }
         private static bool ResolveEndpoints(out CoreAudio.Endpoint aux,
             out CoreAudio.Endpoint vin, out CoreAudio.Endpoint b1, out string missing)
         {
-            if (cachedAux == null || cachedVin == null || cachedB1 == null)
-            {
-                ResolveFromLists(CoreAudio.ListEndpoints(CoreAudio.ERender),
-                    CoreAudio.ListEndpoints(CoreAudio.ECapture),
-                    out cachedAux, out cachedVin, out cachedB1);
-            }
+            // v2.7：每次指派重新解析端点，不用缓存（设备禁用/重连后缓存会指错路）
+            ResolveFromLists(CoreAudio.ListEndpoints(CoreAudio.ERender),
+                CoreAudio.ListEndpoints(CoreAudio.ECapture),
+                out cachedAux, out cachedVin, out cachedB1);
             aux = cachedAux; vin = cachedVin; b1 = cachedB1;
             missing = (aux == null ? "Voicemeeter AUX Input " : "") +
                       (vin == null ? "Voicemeeter Input " : "") +
@@ -4731,8 +4747,8 @@ namespace VoiceModeSwitcher
                 {
                     var names = new List<string>();
                     foreach (var c in left) names.Add(c.Name);
-                    snap.CleanupLines.Add("⚠ 还有明显不用的设备开着：" +
-                        string.Join("、", names.ToArray()) + "，点一键配置会先备份再禁用");
+                    snap.CleanupLines.Add("✔ 声音设备保持原样（不自动禁用）：" +
+                        string.Join("、", names.ToArray()) + " 开着不影响使用");
                 }
             }
             catch (Exception ex) { Log.Write("自检设备清理状态失败: " + ex.Message); }
@@ -4975,7 +4991,9 @@ namespace VoiceModeSwitcher
             lines.Add((defaultsOk ? "✔ " : "✘ ") + defaultsMsg);
             if (!defaultsOk) allOk = false;
 
-            lines.AddRange(DisableUnusedEndpoints(mic, speaker));
+            // v2.7 回退修复：禁用不用设备默认关闭（v2.5 引入，曾误伤真机），
+            // 不再在一键配置里自动禁用任何设备；已禁用的点「恢复被禁用的声音设备」还原。
+            lines.Add("✔ 声音设备保持原样（不自动禁用任何设备）");
             bool translatorOk;
             lines.Add(ConfigureTranslatorStep(mic, speaker, out translatorOk));
             if (!translatorOk) allOk = false;
@@ -6851,8 +6869,8 @@ namespace VoiceModeSwitcher
     // ---- v2.6 自动更新：GitHub 清单检查 + SHA256 校验 + 备份替换失败回滚 ----
     public static class AutoUpdater
     {
-        public const string CurrentVersion = "2.6.0";
-        public const string DisplayVersion = "v2.6";
+        public const string CurrentVersion = "2.7.0";
+        public const string DisplayVersion = "v2.7";
         public const string ManifestUrl =
             "https://raw.githubusercontent.com/yixiulab/VoiceModeSwitcher/main/version.json";
         public const string DefaultDownloadUrl =
@@ -8444,13 +8462,67 @@ namespace VoiceModeSwitcher
             }
 
 
+
+            // ---- v2.7 回退修复回归 ----
+            {
+                Check(AppAudioRouting.OutputTarget(AppAudioRouting.AppGroup.Teams, VoiceMode.Translate)
+                      == AppAudioRouting.EndpointTarget.Aux, "v27翻译模式Teams输出AUX");
+                Check(AppAudioRouting.OutputTarget(AppAudioRouting.AppGroup.Teams, VoiceMode.Normal)
+                      == AppAudioRouting.EndpointTarget.Aux, "v27正常模式Teams输出恒AUX");
+                Check(AppAudioRouting.OutputTarget(AppAudioRouting.AppGroup.WhatsAppDesktop, VoiceMode.Translate)
+                      == AppAudioRouting.EndpointTarget.Aux, "v27翻译模式WhatsApp输出AUX");
+                Check(AppAudioRouting.OutputTarget(AppAudioRouting.AppGroup.Chrome, VoiceMode.Translate)
+                      == AppAudioRouting.EndpointTarget.Aux &&
+                      AppAudioRouting.OutputTarget(AppAudioRouting.AppGroup.Chrome, VoiceMode.Normal)
+                      == AppAudioRouting.EndpointTarget.VoicemeeterInput, "v27浏览器翻译AUX正常Input");
+                Check(AppAudioRouting.InputTarget(VoiceMode.Translate) == AppAudioRouting.EndpointTarget.OutB1,
+                      "v27输入恒OutB1");
+                var p27 = ModeLogic.BuildParameters(VoiceMode.Translate, new Controls());
+                Check(p27["Strip[4].A1"] == 0 && p27["Strip[4].B2"] == 1 && p27["Strip[4].B1"] == 0,
+                      "v27翻译模式对方路只进B2不进A1");
+                // 耳机硬优先：外放是系统默认且以前确认过，也不能排在已连接耳机前面
+                var spk27 = DeviceMatcher.ScoreSpeaker(
+                    new DeviceInfo { Name = "Speaker (Realtek(R) Audio)", Type = 3 },
+                    "Speaker (Realtek(R) Audio)", "Speaker (Realtek(R) Audio)", "",
+                    new List<string> { "Speaker (Realtek(R) Audio)", "耳机 (EDIFIER X5 Pro)" });
+                var hp27 = DeviceMatcher.ScoreSpeaker(
+                    new DeviceInfo { Name = "耳机 (EDIFIER X5 Pro)", Type = 3 },
+                    "Speaker (Realtek(R) Audio)", "Speaker (Realtek(R) Audio)", "",
+                    new List<string> { "Speaker (Realtek(R) Audio)", "耳机 (EDIFIER X5 Pro)" });
+                Check(hp27.Score > spk27.Score, "v27耳机优先于外放音箱");
+                var pair27 = DeviceMatcher.SelectPair(
+                    new List<DeviceInfo> { new DeviceInfo { Name = "麦克风阵列 (Intel)", Type = 3 } },
+                    new List<DeviceInfo> {
+                        new DeviceInfo { Name = "Speaker (Realtek(R) Audio)", Type = 3 },
+                        new DeviceInfo { Name = "耳机 (EDIFIER X5 Pro)", Type = 3 } },
+                    "麦克风阵列 (Intel)", "Speaker (Realtek(R) Audio)", "", "",
+                    "Speaker (Realtek(R) Audio)", "",
+                    new List<string> { "麦克风阵列 (Intel)" },
+                    new List<string> { "Speaker (Realtek(R) Audio)", "耳机 (EDIFIER X5 Pro)" },
+                    PcKind.Laptop);
+                Check(pair27.Speaker != null && DeviceMatcher.IsHeadphone(pair27.Speaker.Name),
+                      "v27整套选择耳机不选外放");
+                // 端点解析精确名优先：Input 在前、AUX 在后也不能把 AUX 解析成 Input
+                CoreAudio.Endpoint aux27, vin27, b127;
+                bool ok27 = AppAudioRouting.ResolveFromLists(
+                    new List<CoreAudio.Endpoint> {
+                        new CoreAudio.Endpoint { Id = "vin", FriendlyName = "Voicemeeter Input (VB-Audio Voicemeeter VAIO)", DeviceDesc = "Voicemeeter VAIO" },
+                        new CoreAudio.Endpoint { Id = "aux", FriendlyName = "Voicemeeter AUX Input (VB-Audio Voicemeeter VAIO)", DeviceDesc = "Voicemeeter AUX VAIO" } },
+                    new List<CoreAudio.Endpoint> {
+                        new CoreAudio.Endpoint { Id = "b2", FriendlyName = "Voicemeeter Out B2 (VB-Audio Voicemeeter VAIO)" },
+                        new CoreAudio.Endpoint { Id = "b1", FriendlyName = "Voicemeeter Out B1 (VB-Audio Voicemeeter VAIO)" } },
+                    out aux27, out vin27, out b127);
+                Check(ok27 && aux27.Id == "aux" && vin27.Id == "vin" && b127.Id == "b1",
+                      "v27端点精确解析AUX不混Input");
+            }
+
             // ---- v2.6 自动更新 ----
             {
                 Check(AutoUpdater.CompareVersions("2.6.0", "2.5.0") > 0, "v26新版大于旧版");
                 Check(AutoUpdater.CompareVersions("2.6", "2.6.0") == 0, "v26段数不同补零相等");
                 Check(AutoUpdater.CompareVersions("v2.10.0", "2.9.9") > 0, "v26版本号按数字比不按字符串");
                 Check(AutoUpdater.CompareVersions("2.5.9", "2.6.0") < 0, "v26旧版小于新版");
-                Check(AutoUpdater.IsNewer("2.7.0", AutoUpdater.CurrentVersion), "v26清单新版判定更新");
+                Check(AutoUpdater.IsNewer("2.8.0", AutoUpdater.CurrentVersion), "v26清单新版判定更新");
                 Check(!AutoUpdater.IsNewer(AutoUpdater.CurrentVersion, AutoUpdater.CurrentVersion),
                       "v26同版不重复更新");
                 string goodSha = new string('a', 64);
