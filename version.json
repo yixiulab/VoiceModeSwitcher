@@ -1,0 +1,6 @@
+{
+  "version": "2.6.0",
+  "download_url": "https://github.com/yixiulab/VoiceModeSwitcher/raw/main/VoiceModeSwitcher.exe",
+  "sha256": "27ca83b77bf96253070167ebf32555ba3aff83dc2e421f27372ef5e99cee4245",
+  "notes": "v2.6 自动更新：每天检查 GitHub 新版，下载校验 SHA256 后自动替换重启，失败回滚旧版；主界面可关自动更新、可手动检查更新。"
+}
