@@ -1,4 +1,4 @@
-// 一键声音模式 v2.3（Teams 自动指派 + 窗口分辨率适配 + A1 输出失效自动修复 + 多设备透明评分、耳麦配对、拿不准先确认） — Voicemeeter Banana 三模式切换（翻译 / 正常 / 共享）
+// 一键声音模式 v2.4（虚拟线成对选择防配错 + Teams 自动指派 + 窗口分辨率适配 + A1 输出失效自动修复 + 多设备透明评分、耳麦配对、拿不准先确认） — Voicemeeter Banana 三模式切换（翻译 / 正常 / 共享）
 // C# WinForms, .NET Framework, 零第三方依赖。Remote API / CoreAudio 全部手写互操作。
 using System;
 using System.Collections.Generic;
@@ -54,6 +54,7 @@ namespace VoiceModeSwitcher
         public string SpeakerName = "", SpeakerHardwareId = "";
         public string TranslatorExe = "SpeechTranslate.exe"; // 翻译软件固定为 SpeechTranslate，自动匹配进程
         public string TranslatorConfigPath = ""; // 诊断学习/强证据锁定到的 SpeechTranslate 真实配置文件
+        public string CableRenderName = "", CableCaptureName = ""; // 虚拟线成对选择结果（Messenger输入 ↔ Strip2 输入，同一套）
         public VoiceMode Mode = VoiceMode.Normal;
         public bool MyOn = true; public double MyGain = 0;
         public double WebGain = -8;
@@ -93,6 +94,7 @@ namespace VoiceModeSwitcher
             w("SpeakerName", SpeakerName); w("SpeakerHardwareId", SpeakerHardwareId);
             w("TranslatorExe", TranslatorExe);
             w("TranslatorConfigPath", TranslatorConfigPath);
+            w("CableRenderName", CableRenderName); w("CableCaptureName", CableCaptureName);
             w("Mode", ((int)Mode).ToString());
             w("MyOn", MyOn ? "1" : "0"); w("MyGain", MyGain.ToString(CultureInfo.InvariantCulture));
             w("WebGain", WebGain.ToString(CultureInfo.InvariantCulture));
@@ -134,6 +136,8 @@ namespace VoiceModeSwitcher
                         case "SpeakerHardwareId": c.SpeakerHardwareId = v; break;
                         case "TranslatorExe": c.TranslatorExe = v; break;
                         case "TranslatorConfigPath": c.TranslatorConfigPath = v; break;
+                        case "CableRenderName": c.CableRenderName = v; break;
+                        case "CableCaptureName": c.CableCaptureName = v; break;
                         case "Mode": if (int.TryParse(v, out n) && n >= 0 && n <= 2) c.Mode = (VoiceMode)n; break;
                         case "MyOn": c.MyOn = v == "1"; break;
                         case "MyGain": if (double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) c.MyGain = d; break;
@@ -708,6 +712,93 @@ namespace VoiceModeSwitcher
             foreach (DeviceInfo d in inputs)
                 if (IsLine1(d.Name)) { if (d.Type == 3) return d; if (best == null) best = d; }
             return best;
+        }
+
+        // 虚拟线成对选择（v2.4 真机 bug）：电脑上可能同时有 VB-CABLE（CABLE Input/Output）
+        // 和 Virtual Audio Cable（Line 1）两套线。SpeechTranslate Messenger输入（播放端）与
+        // Voicemeeter Strip2 输入（录音端）必须同一套，否则英文 TTS 进不了 Voicemeeter。
+        // 以 SpeechTranslate 实际能选的为准（v2.4 真机：其 Messenger输入下拉只有 Line 1
+        // 和 Voicemod 线路，根本没有 CABLE Input，哪怕 Windows 里已启用）。所以优先 VAC
+        // Line 1 两头配对，没有 VAC 完整一对时才退 VB-CABLE。
+        public enum CableKind { None, VbCable, Vac }
+        public static CableKind CableKindOf(string name)
+        {
+            string n = N(name);
+            if (n.Contains("vb-audio virtual cable") || n.Contains("cable input") ||
+                n.Contains("cable output") || n.Contains("cable in ")) return CableKind.VbCable;
+            if (n.Contains("virtual audio cable") || n.Contains("line 1")) return CableKind.Vac;
+            return CableKind.None;
+        }
+        public static bool PairConsistent(string renderName, string captureName)
+        {
+            CableKind a = CableKindOf(renderName), b = CableKindOf(captureName);
+            return a != CableKind.None && a == b;
+        }
+        public class CablePair
+        {
+            public CableKind Kind = CableKind.None;
+            public string RenderName = "";       // Messenger输入（播放端显示名）
+            public DeviceInfo Capture;           // Strip2 输入（Remote API 设备）
+            public bool Complete { get { return Kind != CableKind.None && RenderName != "" && Capture != null; } }
+            public string Describe()
+            {
+                return (Kind == CableKind.VbCable ? "VB-CABLE" : Kind == CableKind.Vac ? "Virtual Audio Cable" : "虚拟线") +
+                       "：" + RenderName + " ↔ " + (Capture != null ? Capture.Name : "（无录音端）");
+            }
+        }
+        private static bool IsCableRenderSide(string name, CableKind kind)
+        {
+            string n = N(name);
+            if (kind == CableKind.VbCable) return n.Contains("input") || n.Contains("cable in");
+            return true; // VAC 播放端就是 Line 1
+        }
+        private static bool IsCableCaptureSide(string name, CableKind kind)
+        {
+            string n = N(name);
+            if (kind == CableKind.VbCable) return n.Contains("output");
+            return true;
+        }
+        // captureDevices: Voicemeeter Remote API 输入设备名单；renderNames: Windows 播放端点显示名
+        public static CablePair ChoosePair(List<DeviceInfo> captureDevices, List<string> renderNames)
+        {
+            foreach (CableKind kind in new CableKind[] { CableKind.Vac, CableKind.VbCable })
+            {
+                string render = "";
+                foreach (string name in renderNames ?? new List<string>())
+                    if (CableKindOf(name) == kind && IsCableRenderSide(name, kind) && !IsVm(name))
+                    { render = name; break; }
+                DeviceInfo capture = null;
+                foreach (DeviceInfo d in captureDevices ?? new List<DeviceInfo>())
+                    if (CableKindOf(d.Name) == kind && IsCableCaptureSide(d.Name, kind))
+                    { if (d.Type == 3) { capture = d; break; } if (capture == null) capture = d; }
+                if (render != "" && capture != null)
+                    return new CablePair { Kind = kind, RenderName = render, Capture = capture };
+            }
+            // 没有完整一对：退回旧行为（任一录音端），Complete=false 由调用方报告
+            DeviceInfo any = FindLine1(captureDevices ?? new List<DeviceInfo>());
+            if (any == null) return new CablePair();
+            var pair = new CablePair { Kind = CableKindOf(any.Name), Capture = any };
+            foreach (string name in renderNames ?? new List<string>())
+                if (PairConsistent(name, any.Name) && IsCableRenderSide(name, pair.Kind)) { pair.RenderName = name; break; }
+            return pair;
+        }
+        // 只看 Windows 端点名单选播放端（SpeechTranslate Messenger输入用），与 ChoosePair 同一优先序
+        public static string ChooseRenderName(List<string> renderNames, List<string> captureNames)
+        {
+            foreach (CableKind kind in new CableKind[] { CableKind.Vac, CableKind.VbCable })
+            {
+                string render = "";
+                foreach (string name in renderNames ?? new List<string>())
+                    if (CableKindOf(name) == kind && IsCableRenderSide(name, kind) && !IsVm(name))
+                    { render = name; break; }
+                bool hasCapture = false;
+                foreach (string name in captureNames ?? new List<string>())
+                    if (CableKindOf(name) == kind && IsCableCaptureSide(name, kind)) { hasCapture = true; break; }
+                if (render != "" && hasCapture) return render;
+            }
+            foreach (string name in renderNames ?? new List<string>())
+                if (IsLine1(name) && !IsVm(name)) return name;
+            return "";
         }
     }
 
@@ -2769,7 +2860,7 @@ namespace VoiceModeSwitcher
                 string html;
                 using (var client = new WebClient())
                 {
-                    client.Headers.Add("User-Agent", "VoiceModeSwitcher/2.3");
+                    client.Headers.Add("User-Agent", "VoiceModeSwitcher/2.4");
                     html = client.DownloadString(pageUrl);
                 }
                 string zipUrl = ParseOfficialDownloadUrl(html, pattern);
@@ -2790,7 +2881,7 @@ namespace VoiceModeSwitcher
                 Log.Write("下载官方组件 " + label + " 来源=" + zipUrl);
                 using (var client = new WebClient())
                 {
-                    client.Headers.Add("User-Agent", "VoiceModeSwitcher/2.3");
+                    client.Headers.Add("User-Agent", "VoiceModeSwitcher/2.4");
                     client.DownloadFile(zipUrl, zipPath);
                 }
                 string extractDir = Path.Combine(workDir, "extracted");
@@ -4465,7 +4556,8 @@ namespace VoiceModeSwitcher
                 MicName = SpeechTranslateConfig.WindowsDisplayNameForMic(mic != null ? mic.Name : cfg.MicName),
                 SpeakerName = earphoneConnected
                     ? SpeechTranslateConfig.WindowsDisplayNameForSpeaker(speaker.Name) : "",
-                Line1Name = SpeechTranslateConfig.Line1DisplayName(),
+                Line1Name = (cfg.CableRenderName != "" && VirtualDevices.PairConsistent(cfg.CableRenderName, cfg.CableCaptureName))
+                    ? cfg.CableRenderName : SpeechTranslateConfig.Line1DisplayName(),
                 OutB2Name = SpeechTranslateConfig.OutB2DisplayName()
             };
             bool wasRunning = SpeechTranslateConfig.IsRunning();
@@ -4550,15 +4642,19 @@ namespace VoiceModeSwitcher
             if (DeviceMatcher.IsVirtual(speaker.Name))
             { message = "耳机不能选虚拟设备，请选真实耳机或音箱。"; return false; }
             var inputs = vm.InputDevices();
-            DeviceInfo line1 = VirtualDevices.FindLine1(inputs);
+            var renderNames = new List<string>();
+            foreach (CoreAudio.Endpoint e in CoreAudio.ListEndpoints(CoreAudio.ERender)) renderNames.Add(e.FriendlyName);
+            var cablePair = VirtualDevices.ChoosePair(inputs, renderNames);
+            DeviceInfo line1 = cablePair.Capture;
             if (line1 == null)
-            { message = "基础设置：没找到 Line 1，英语翻译路接不上，请安装 VB-Cable 后重启电脑再来。"; return false; }
+            { message = "基础设置：没找到虚拟线（VB-CABLE / Line 1），英语翻译路接不上，请安装 VB-Cable 后重启电脑再来。"; return false; }
+            cfg.CableRenderName = cablePair.RenderName; cfg.CableCaptureName = line1.Name;
             cfg.MicName = mic.Name; cfg.MicHardwareId = mic.HardwareId;
             cfg.SpeakerName = speaker.Name; cfg.SpeakerHardwareId = speaker.HardwareId;
             if (string.IsNullOrEmpty(cfg.TranslatorExe)) cfg.TranslatorExe = TranslatorProcess.DefaultExe;
             var fails = new List<string>();
             if (!vm.SetString("Strip[0].Device.wdm", mic.Name)) fails.Add("麦克风设备");
-            if (!vm.SetString("Strip[2].Device.wdm", line1.Name)) fails.Add("Line 1 设备");
+            if (!vm.SetString("Strip[2].Device.wdm", line1.Name)) fails.Add("虚拟线设备");
             if (!vm.SetString("Bus[0].Device.wdm", speaker.Name)) fails.Add("耳机设备");
             string[] labels = { "中文麦克风", "变声麦", "英语翻译", "网页声音", "对方声音" };
             for (int i = 0; i < 5; i++)
@@ -4578,12 +4674,19 @@ namespace VoiceModeSwitcher
             };
             // Device.wdm/ks/mme/asio 是只写参数，读回必须用只读的 Device.name（官方参数表）
             checkString("Strip[0].Device.name", mic.Name, "麦克风设备");
-            checkString("Strip[2].Device.name", line1.Name, "Line 1 设备");
+            checkString("Strip[2].Device.name", line1.Name, "虚拟线设备");
+            // 读回校验两头配对一致：Strip2 实际设备与 Messenger输入 必须是同一套虚拟线
+            string strip2Actual;
+            if (vm.GetString("Strip[2].Device.name", out strip2Actual) && !string.IsNullOrEmpty(strip2Actual) &&
+                cablePair.RenderName != "" && !VirtualDevices.PairConsistent(cablePair.RenderName, strip2Actual))
+                verify.Add("虚拟线两头不一致（" + cablePair.RenderName + " ↔ " + strip2Actual + "）");
+            if (!cablePair.Complete)
+                verify.Add("虚拟线缺一头（" + cablePair.Describe() + "），请装 VB-Cable 后重启再一键配置");
             checkString("Bus[0].Device.name", speaker.Name, "耳机设备");
             for (int i = 0; i < 5; i++) checkString("Strip[" + i + "].Label", labels[i], labels[i] + "改名");
             foreach (string v in verify) if (!fails.Contains(v)) fails.Add(v);
-            Log.Write("应用基础设置 mic=" + mic.Name + " speaker=" + speaker.Name + " line1=" + line1.Name + " fails=" + fails.Count);
-            if (fails.Count == 0) { message = "基础设置完成（麦克风、Line 1 英语路、耳机、五路中文名）"; return true; }
+            Log.Write("应用基础设置 mic=" + mic.Name + " speaker=" + speaker.Name + " cable=" + cablePair.Describe() + " fails=" + fails.Count);
+            if (fails.Count == 0) { message = "基础设置完成（麦克风、虚拟线英语路 " + cablePair.Describe() + "、耳机、五路中文名）"; return true; }
             message = "基础设置有几项没设上：" + string.Join("、", fails.ToArray()) + "。请确认设备没被其他软件独占，点「声音异常？点此重置」后重试。";
             return false;
         }
@@ -5439,7 +5542,7 @@ namespace VoiceModeSwitcher
             string v = UnescapeJson(value.Trim()).ToLowerInvariant();
             if (v.Contains("out b1") || v.Contains("out b2")) { id = SettingId.MessengerOutput; score = 100; return true; }
             if (v.Contains("voicemeeter") && v.Contains("out")) { id = SettingId.MessengerOutput; score = 90; return true; }
-            if (v.Contains("line 1") || v.Contains("virtual audio cable") || v.Contains("cable output"))
+            if (v.Contains("line 1") || v.Contains("virtual audio cable") || v.Contains("cable output") || v.Contains("cable input") || v.Contains("vb-audio virtual cable"))
             { id = SettingId.MessengerInput; score = 100; return true; }
             if (v.Contains("voicemod") && (v.Contains("线路") || v.Contains("line")))
             { id = SettingId.MessengerInput; score = 95; return true; }
@@ -5897,11 +6000,11 @@ namespace VoiceModeSwitcher
         // Line 1 的 Windows 显示名，如「线路 (Virtual Audio Cable)」
         public static string Line1DisplayName()
         {
-            foreach (int flow in new int[] { CoreAudio.ERender, CoreAudio.ECapture })
-                foreach (CoreAudio.Endpoint e in CoreAudio.ListEndpoints(flow))
-                    if (VirtualDevices.IsLine1(e.FriendlyName) && !DeviceMatcher.NameContains(e.FriendlyName, "voicemeeter"))
-                        return e.FriendlyName;
-            return "线路 (Virtual Audio Cable)";
+            var render = new List<string>(); var capture = new List<string>();
+            foreach (CoreAudio.Endpoint e in CoreAudio.ListEndpoints(CoreAudio.ERender)) render.Add(e.FriendlyName);
+            foreach (CoreAudio.Endpoint e in CoreAudio.ListEndpoints(CoreAudio.ECapture)) capture.Add(e.FriendlyName);
+            string name = VirtualDevices.ChooseRenderName(render, capture);
+            return name != "" ? name : "CABLE Input (VB-Audio Virtual Cable)";
         }
     }
 
@@ -6027,6 +6130,37 @@ namespace VoiceModeSwitcher
             var vcMiss = VirtualDevices.Check(new List<DeviceInfo>(), vOut2);
             Check(!vcMiss.AllOk && vcMiss.Missing.Contains("Line 1") && vcMiss.Missing.Contains("Voicemeeter Out B2"), "缺哪项具体报哪项");
             Check(VirtualDevices.FindLine1(vIn) != null, "FindLine1变体");
+            // v2.4 双虚拟线并存：Messenger输入与 Strip2 必须同一套，优先 VB-CABLE
+            var dualCapture = new List<DeviceInfo>
+            {
+                new DeviceInfo { Name = "Line 1 (Virtual Audio Cable)", Type = 3, IsInput = true },
+                new DeviceInfo { Name = "CABLE Output (VB-Audio Virtual Cable)", Type = 3, IsInput = true },
+            };
+            var dualRender = new List<string> { "Line 1 (Virtual Audio Cable)", "CABLE Input (VB-Audio Virtual Cable)",
+                "Voicemeeter Input (VB-Audio Voicemeeter VAIO)" };
+            var dualPair = VirtualDevices.ChoosePair(dualCapture, dualRender);
+            Check(dualPair.Complete && dualPair.Kind == VirtualDevices.CableKind.Vac &&
+                  dualPair.RenderName.Contains("Line 1") && dualPair.Capture.Name.Contains("Line 1"),
+                  "双虚拟线并存优先Line1成对(SpeechTranslate能选的)");
+            Check(VirtualDevices.PairConsistent(dualPair.RenderName, dualPair.Capture.Name), "双虚拟线两头配对一致");
+            Check(!VirtualDevices.PairConsistent("Line 1 (Virtual Audio Cable)", "CABLE Output (VB-Audio Virtual Cable)"),
+                  "Line1配CABLE Output判不一致(v2.4真机bug)");
+            var vacPair = VirtualDevices.ChoosePair(
+                new List<DeviceInfo> { new DeviceInfo { Name = "Line 1 (Virtual Audio Cable)", Type = 3, IsInput = true } },
+                new List<string> { "线路 (Virtual Audio Cable)" });
+            Check(vacPair.Complete && vacPair.Kind == VirtualDevices.CableKind.Vac, "只有VAC时Line1两头成对");
+            var halfPair = VirtualDevices.ChoosePair(dualCapture,
+                new List<string> { "Line 1 (Virtual Audio Cable)" });
+            Check(halfPair.Complete && halfPair.Kind == VirtualDevices.CableKind.Vac,
+                  "只有Line1播放端时Line1两头配对");
+            var vbOnlyPair = VirtualDevices.ChoosePair(
+                new List<DeviceInfo> { new DeviceInfo { Name = "CABLE Output (VB-Audio Virtual Cable)", Type = 3, IsInput = true } },
+                new List<string> { "CABLE Input (VB-Audio Virtual Cable)" });
+            Check(vbOnlyPair.Complete && vbOnlyPair.Kind == VirtualDevices.CableKind.VbCable,
+                  "没有VAC时退VB-CABLE成对");
+            Check(VirtualDevices.ChooseRenderName(dualRender,
+                new List<string> { "Line 1 (Virtual Audio Cable)", "CABLE Output (VB-Audio Virtual Cable)" })
+                  .Contains("Line 1"), "Messenger输入选名与Strip2同优先序");
             // v1.4：虚拟设备查 Windows CoreAudio 端点名单（播放+录音），不查硬件名单
             var epCapture = new List<string> { "麦克风阵列 (Intel)", "Line 1 (Virtual Audio Cable)",
                 "Voicemeeter Out B1 (VB-Audio Voicemeeter VAIO)", "Voicemeeter Out B2 (VB-Audio Voicemeeter VAIO)" };
