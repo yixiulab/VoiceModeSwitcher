@@ -1,4 +1,4 @@
-// 一键声音模式 v2.5（实战经验完善：信号链一键自检诊断 + 配置后自动验收不假报 + SpeechTranslate 本地优先） — Voicemeeter Banana 三模式切换（翻译 / 正常 / 共享）
+// 一键声音模式 v2.6（自动更新：GitHub 清单检查 + SHA256 校验 + 备份替换失败回滚） — Voicemeeter Banana 双模式切换（翻译 / 正常）
 // C# WinForms, .NET Framework, 零第三方依赖。Remote API / CoreAudio 全部手写互操作。
 using System;
 using System.Collections.Generic;
@@ -63,6 +63,8 @@ namespace VoiceModeSwitcher
         public bool MonitorEnglish = true;
         public bool WizardDone = false;
         public bool AutoStart = false; // 开机自启（托盘常驻自动指派），默认关
+        public bool AutoUpdate = true; // 自动更新（每天检查 GitHub 新版），默认开
+        public long LastUpdateCheckTicks = 0; // 上次检查更新时间（UTC ticks，0=没查过）
         public string PrevDefaultRenderId = "", PrevDefaultCaptureId = "";
         public bool DefaultsSaved = false;
         public int MainWinX = 0, MainWinY = 0, MainWinW = 0, MainWinH = 0; // 主窗口大小位置（0=未保存，自动适配屏幕）
@@ -105,6 +107,8 @@ namespace VoiceModeSwitcher
             w("MonitorEnglish", MonitorEnglish ? "1" : "0");
             w("WizardDone", WizardDone ? "1" : "0");
             w("AutoStart", AutoStart ? "1" : "0");
+            w("AutoUpdate", AutoUpdate ? "1" : "0");
+            w("LastUpdateCheckTicks", LastUpdateCheckTicks.ToString());
             w("PrevDefaultRenderId", PrevDefaultRenderId);
             w("PrevDefaultCaptureId", PrevDefaultCaptureId);
             w("DefaultsSaved", DefaultsSaved ? "1" : "0");
@@ -150,6 +154,8 @@ namespace VoiceModeSwitcher
                         case "MonitorEnglish": c.MonitorEnglish = v == "1"; break;
                         case "WizardDone": c.WizardDone = v == "1"; break;
                         case "AutoStart": c.AutoStart = v == "1"; break;
+                        case "AutoUpdate": c.AutoUpdate = v == "1"; break;
+                        case "LastUpdateCheckTicks": long lt; if (long.TryParse(v, out lt)) c.LastUpdateCheckTicks = lt; break;
                         case "PrevDefaultRenderId": c.PrevDefaultRenderId = v; break;
                         case "PrevDefaultCaptureId": c.PrevDefaultCaptureId = v; break;
                         case "DefaultsSaved": c.DefaultsSaved = v == "1"; break;
@@ -3326,6 +3332,10 @@ namespace VoiceModeSwitcher
         private enum StatusLevel { Success, Warning, Error }
         private CheckBox monitorCheck;
         private CheckBox autoStartCheck;
+        private CheckBox autoUpdateCheck;
+        private ToolStripMenuItem trayAutoUpdateItem;
+        private bool updateChecking = false;
+        private readonly string updatedFromVersion;
         private bool updating;
         private int lastRoutingMode = -1; // 按软件指派只在模式变化时立即执行，避免拖滑杆反复调用
         // 常驻监测：WhatsApp/Chrome/Edge/Teams 打开或开始出声就自动指派，失败自动重试
@@ -3343,11 +3353,13 @@ namespace VoiceModeSwitcher
         [DllImport("user32.dll")] private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint modifiers, uint vk);
         [DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
-        public MainForm(IVoicemeeterClient vm, AppConfig cfg) : this(vm, cfg, false) { }
+        public MainForm(IVoicemeeterClient vm, AppConfig cfg) : this(vm, cfg, false, "") { }
         public MainForm(IVoicemeeterClient vm, AppConfig cfg, bool startInTray)
+            : this(vm, cfg, startInTray, "") { }
+        public MainForm(IVoicemeeterClient vm, AppConfig cfg, bool startInTray, string updatedFromVersion)
         {
-            this.vm = vm; this.cfg = cfg;
-            Text = "一键声音模式";
+            this.vm = vm; this.cfg = cfg; this.updatedFromVersion = updatedFromVersion;
+            Text = "一键声音模式 " + AutoUpdater.DisplayVersion;
             ClientSize = new Size(640, 872);
             AutoScroll = true; // 小分辨率/高缩放下窗口缩到工作区内，内容滚动看全
             AutoScrollMinSize = new Size(640, 900);
@@ -3358,7 +3370,7 @@ namespace VoiceModeSwitcher
             WindowFit.Apply(this, new Size(640, 872), new Size(420, 480), cfg.MainWinX, cfg.MainWinY, cfg.MainWinW, cfg.MainWinH);
 
             Controls.Add(new Label { Text = "一键声音模式", Location = new Point(28, 18), AutoSize = true, Font = new Font("Microsoft YaHei UI", 24f, FontStyle.Bold), ForeColor = Color.White });
-            Controls.Add(new Label { Text = "点一个模式，声音自动切换好", Location = new Point(30, 66), AutoSize = true, Font = new Font("Microsoft YaHei UI", 12f), ForeColor = Muted });
+            Controls.Add(new Label { Text = "点一个模式，声音自动切换好　·　" + AutoUpdater.DisplayVersion + "　·　快捷键 Ctrl+Alt+1/2", Location = new Point(30, 66), AutoSize = true, Font = new Font("Microsoft YaHei UI", 12f), ForeColor = Muted });
             connLabel = new Label { Location = new Point(400, 26), Size = new Size(212, 30), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Microsoft YaHei UI", 11.5f) };
             Controls.Add(connLabel);
 
@@ -3390,12 +3402,15 @@ namespace VoiceModeSwitcher
             autoStartCheck = new CheckBox { Text = "开机自动启动", Location = new Point(272, y + 2), AutoSize = true, ForeColor = Color.White, Font = new Font("Microsoft YaHei UI", 12f) };
             autoStartCheck.CheckedChanged += (s, e) => { if (!updating) SetAutoStart(autoStartCheck.Checked); };
             Controls.Add(autoStartCheck);
-            Controls.Add(new Label { Text = "快捷键 Ctrl+Alt+1/2", Location = new Point(420, y + 4), Size = new Size(192, 26), TextAlign = ContentAlignment.MiddleRight, ForeColor = Muted });
+            autoUpdateCheck = new CheckBox { Text = "自动更新", Location = new Point(448, y + 2), AutoSize = true, ForeColor = Color.White, Font = new Font("Microsoft YaHei UI", 12f) };
+            autoUpdateCheck.CheckedChanged += (s, e) => { if (!updating) SetAutoUpdate(autoUpdateCheck.Checked); };
+            Controls.Add(autoUpdateCheck);
             y += 40;
 
-            AddDarkButton("设备设置", 28, y, false, (s, e) => OpenWizard());
-            AddDarkButton("使用清单", 228, y, false, (s, e) => new ChecklistForm(vm).ShowDialog(this));
-            AddDarkButton("声音异常？点此重置", 428, y, true, (s, e) => ResetEngine());
+            AddDarkButton("设备设置", 28, y, false, (s, e) => OpenWizard(), 138);
+            AddDarkButton("使用清单", 174, y, false, (s, e) => new ChecklistForm(vm).ShowDialog(this), 138);
+            AddDarkButton("检查更新", 320, y, false, (s, e) => CheckUpdate(true), 138);
+            AddDarkButton("声音异常？点此重置", 466, y, true, (s, e) => ResetEngine(), 146);
             y += 64;
 
             statusBaseY = y;
@@ -3436,6 +3451,13 @@ namespace VoiceModeSwitcher
                     OpenWizard();
                 else
                     SaveAndApply(true);
+                if (!string.IsNullOrEmpty(updatedFromVersion))
+                    SetStatus("✔ 已自动更新到 " + AutoUpdater.DisplayVersion + "，原模式与配置已恢复。", false);
+                // 启动时检查更新（每天一次，无网络静默跳过）
+                if (cfg.AutoUpdate && AutoUpdater.CheckDue(
+                        cfg.LastUpdateCheckTicks > 0 ? new DateTime(cfg.LastUpdateCheckTicks, DateTimeKind.Utc) : DateTime.MinValue,
+                        DateTime.UtcNow))
+                    CheckUpdate(false);
             };
             FormClosing += (s, e) =>
             {
@@ -3484,11 +3506,11 @@ namespace VoiceModeSwitcher
             Controls.Add(panel);
             y += 118;
         }
-        private void AddDarkButton(string text, int x, int y, bool warn, EventHandler onClick)
+        private void AddDarkButton(string text, int x, int y, bool warn, EventHandler onClick, int width = 184)
         {
             var b = new Button
             {
-                Text = text, Location = new Point(x, y), Size = new Size(184, 50),
+                Text = text, Location = new Point(x, y), Size = new Size(width, 50),
                 Font = new Font("Microsoft YaHei UI", 12f),
                 BackColor = warn ? Color.FromArgb(74, 52, 18) : Card,
                 ForeColor = warn ? Color.FromArgb(255, 205, 120) : Color.White,
@@ -3580,6 +3602,7 @@ namespace VoiceModeSwitcher
             monitorCheck.Checked = cfg.MonitorEnglish;
             if (autoStartCheck != null)
                 autoStartCheck.Checked = AutoStartManager.IsEnabled(new RegistryRunStore(), AutoStartManager.CurrentExePath());
+            if (autoUpdateCheck != null) autoUpdateCheck.Checked = cfg.AutoUpdate;
             webWarnLabel.Text = cfg.WebOnByMode[(int)cfg.Mode] ? "⚠ 网页声正在发给对方" : "";
             if (myHintLabel != null)
                 myHintLabel.Text = cfg.Mode == VoiceMode.Translate ? "翻译模式下是合成的英语" : "正常模式下是你的麦克风原声";
@@ -3701,6 +3724,12 @@ namespace VoiceModeSwitcher
             trayAutoStartItem.Checked = AutoStartManager.IsEnabled(new RegistryRunStore(), AutoStartManager.CurrentExePath());
             trayAutoStartItem.Click += (s, e) => SetAutoStart(trayAutoStartItem.Checked);
             menu.Items.Add(trayAutoStartItem);
+            trayAutoUpdateItem = new ToolStripMenuItem("自动更新");
+            trayAutoUpdateItem.CheckOnClick = true;
+            trayAutoUpdateItem.Checked = cfg.AutoUpdate;
+            trayAutoUpdateItem.Click += (s, e) => SetAutoUpdate(trayAutoUpdateItem.Checked);
+            menu.Items.Add(trayAutoUpdateItem);
+            menu.Items.Add("检查更新（当前 " + AutoUpdater.DisplayVersion + "）", null, (s, e) => CheckUpdate(true));
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("退出", null, (s, e) => { exiting = true; Close(); });
             trayIcon.ContextMenuStrip = menu;
@@ -3741,6 +3770,73 @@ namespace VoiceModeSwitcher
                 ? (enable ? "✔ 已设开机自动启动，开机后自动进托盘常驻指派。" : "已取消开机自动启动。")
                 : "开机自动启动设置失败，请看日志。", !ok);
         }
+        private void SetAutoUpdate(bool enable)
+        {
+            cfg.AutoUpdate = enable;
+            cfg.Save();
+            updating = true;
+            if (autoUpdateCheck != null) autoUpdateCheck.Checked = enable;
+            if (trayAutoUpdateItem != null) trayAutoUpdateItem.Checked = enable;
+            updating = false;
+            SetStatus(enable ? "✔ 已开自动更新：每天检查 GitHub 新版，自动下载校验替换重启。"
+                             : "已关自动更新。需要时点「检查更新」手动查。", false);
+            if (enable) CheckUpdate(false);
+        }
+        // 检查更新：后台线程拉清单/下载校验，回 UI 线程提示与替换重启。
+        // manual=false 是自动检查：没新版/无网络不打扰；有新版直接更新。
+        private void CheckUpdate(bool manual)
+        {
+            if (updateChecking) { if (manual) SetStatus("正在检查更新，请稍等…", false); return; }
+            updateChecking = true;
+            if (manual) SetStatus("正在检查更新（当前 " + AutoUpdater.DisplayVersion + "）…", false);
+            var thread = new Thread(() =>
+            {
+                AutoUpdater.CheckResult result = AutoUpdater.CheckForUpdate();
+                cfg.LastUpdateCheckTicks = DateTime.UtcNow.Ticks;
+                cfg.Save();
+                string downloaded = null;
+                string downloadMessage = "";
+                if (result.HasUpdate)
+                    downloaded = AutoUpdater.DownloadAndVerify(result.Manifest, out downloadMessage);
+                try
+                {
+                    BeginInvoke((Action)(() =>
+                    {
+                        updateChecking = false;
+                        if (!result.HasUpdate)
+                        {
+                            if (manual)
+                                SetStatus(result.Message, result.NetworkFailed ? StatusLevel.Warning : StatusLevel.Success);
+                            return;
+                        }
+                        if (downloaded == null)
+                        {
+                            SetStatus("发现新版 v" + result.Manifest.Version + "，但" + downloadMessage,
+                                StatusLevel.Warning);
+                            return;
+                        }
+                        // 更新重启后恢复原模式与配置（配置已存盘）；托盘隐藏时重启也进托盘
+                        cfg.Save();
+                        string restartArgs = "--updated " + result.Manifest.Version + (Visible ? "" : " --tray");
+                        string launchMessage;
+                        if (AutoUpdater.LaunchUpdater(downloaded, restartArgs, out launchMessage))
+                        {
+                            SetStatus("✔ 新版 v" + result.Manifest.Version +
+                                " 已下载校验通过，软件马上重启完成更新，原模式自动恢复。", false);
+                            Log.Write("自动更新：退出等待替换到 v" + result.Manifest.Version);
+                            var t = new System.Windows.Forms.Timer { Interval = 1200 };
+                            t.Tick += (s2, e2) => { t.Stop(); exiting = true; Close(); };
+                            t.Start();
+                        }
+                        else
+                            SetStatus(launchMessage, StatusLevel.Warning);
+                    }));
+                }
+                catch (Exception ex) { updateChecking = false; Log.Write("自动更新回调失败: " + ex.Message); }
+            });
+            thread.IsBackground = true;
+            thread.Start();
+        }
         private void StartMonitor()
         {
             monitorTimer = new System.Windows.Forms.Timer { Interval = 2500 };
@@ -3753,6 +3849,11 @@ namespace VoiceModeSwitcher
         private AppAudioRouting.TickResult MonitorTick() { return MonitorTick(true); }
         private AppAudioRouting.TickResult MonitorTick(bool checkA1)
         {
+            // 常驻期间每天检查一次更新（无网络静默）
+            if (cfg.AutoUpdate && !updateChecking && AutoUpdater.CheckDue(
+                    cfg.LastUpdateCheckTicks > 0 ? new DateTime(cfg.LastUpdateCheckTicks, DateTimeKind.Utc) : DateTime.MinValue,
+                    DateTime.UtcNow))
+                CheckUpdate(false);
             bool translatorRunning;
             var pidsByGroup = AppAudioRouting.CollectAppPids(out translatorRunning);
             if (translatorWasRunning == null || translatorWasRunning.Value != translatorRunning)
@@ -6747,6 +6848,285 @@ namespace VoiceModeSwitcher
         }
     }
 
+    // ---- v2.6 自动更新：GitHub 清单检查 + SHA256 校验 + 备份替换失败回滚 ----
+    public static class AutoUpdater
+    {
+        public const string CurrentVersion = "2.6.0";
+        public const string DisplayVersion = "v2.6";
+        public const string ManifestUrl =
+            "https://raw.githubusercontent.com/yixiulab/VoiceModeSwitcher/main/version.json";
+        public const string DefaultDownloadUrl =
+            "https://github.com/yixiulab/VoiceModeSwitcher/raw/main/VoiceModeSwitcher.exe";
+
+        public class Manifest
+        {
+            public string Version = "";
+            public string DownloadUrl = "";
+            public string Sha256 = "";
+            public string Notes = "";
+        }
+
+        // 版本比较：a>b 返回正数，相等 0，a<b 负数；段数不同补 0，非法段按 0
+        public static int CompareVersions(string a, string b)
+        {
+            int[] pa = ParseVersion(a), pb = ParseVersion(b);
+            int n = Math.Max(pa.Length, pb.Length);
+            for (int i = 0; i < n; i++)
+            {
+                int va = i < pa.Length ? pa[i] : 0;
+                int vb = i < pb.Length ? pb[i] : 0;
+                if (va != vb) return va.CompareTo(vb);
+            }
+            return 0;
+        }
+        private static int[] ParseVersion(string v)
+        {
+            if (string.IsNullOrEmpty(v)) return new int[0];
+            v = v.Trim().TrimStart('v', 'V');
+            string[] parts = v.Split('.');
+            var list = new List<int>();
+            foreach (string p in parts)
+            {
+                int n; int.TryParse(p.Trim(), out n);
+                list.Add(n);
+            }
+            return list.ToArray();
+        }
+        public static bool IsNewer(string manifestVersion, string currentVersion)
+        {
+            return !string.IsNullOrEmpty(manifestVersion) &&
+                   CompareVersions(manifestVersion, currentVersion) > 0;
+        }
+
+        // 清单解析（零依赖正则取字段）；缺版本或缺哈希返回 null，绝不拿残缺清单更新
+        public static Manifest ParseManifest(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return null;
+            var m = new Manifest
+            {
+                Version = JsonField(json, "version"),
+                DownloadUrl = JsonField(json, "download_url"),
+                Sha256 = JsonField(json, "sha256"),
+                Notes = JsonField(json, "notes")
+            };
+            if (string.IsNullOrEmpty(m.DownloadUrl)) m.DownloadUrl = JsonField(json, "url");
+            if (string.IsNullOrEmpty(m.Version) || string.IsNullOrEmpty(m.Sha256)) return null;
+            if (m.Sha256.Length != 64) return null;
+            foreach (char c in m.Sha256)
+                if (!Uri.IsHexDigit(c)) return null;
+            if (string.IsNullOrEmpty(m.DownloadUrl)) m.DownloadUrl = DefaultDownloadUrl;
+            if (!IsTrustedDownloadUrl(m.DownloadUrl)) return null;
+            return m;
+        }
+        private static string JsonField(string json, string key)
+        {
+            var match = System.Text.RegularExpressions.Regex.Match(json,
+                "\"" + key + "\"\\s*:\\s*\"([^\"]*)\"");
+            return match.Success ? match.Groups[1].Value.Trim() : "";
+        }
+        // 只认本仓库的 GitHub 地址，清单被篡改指向别处一律拒绝
+        public static bool IsTrustedDownloadUrl(string url)
+        {
+            Uri uri;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri)) return false;
+            if (uri.Scheme != "https") return false;
+            string host = uri.Host.ToLowerInvariant();
+            if (host != "github.com" && host != "raw.githubusercontent.com") return false;
+            return uri.AbsolutePath.IndexOf("/yixiulab/VoiceModeSwitcher/",
+                StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static string Sha256OfFile(string path)
+        {
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+            using (var fs = File.OpenRead(path))
+            {
+                byte[] h = sha.ComputeHash(fs);
+                var sb = new StringBuilder();
+                foreach (byte b in h) sb.Append(b.ToString("x2"));
+                return sb.ToString();
+            }
+        }
+        public static bool VerifyHash(string path, string expectedSha256)
+        {
+            try
+            {
+                if (!File.Exists(path) || string.IsNullOrEmpty(expectedSha256)) return false;
+                return string.Equals(Sha256OfFile(path), expectedSha256.Trim(),
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
+        // 替换决策：新文件就位且非空才算成功，否则回滚旧版
+        public static bool ShouldRollback(bool copySucceeded, long newFileSize)
+        {
+            return !copySucceeded || newFileSize <= 0;
+        }
+
+        // 每天检查一次：从未查过或距上次满 24 小时才查
+        public static bool CheckDue(DateTime lastCheckUtc, DateTime nowUtc)
+        {
+            if (lastCheckUtc == DateTime.MinValue) return true;
+            return (nowUtc - lastCheckUtc).TotalHours >= 24;
+        }
+
+        // 生成替换脚本：等旧进程退出 -> 备份旧 exe -> 复制新版 -> 失败回滚 -> 重启软件
+        public static string BuildUpdateScript(int pid, string currentExe, string newExe,
+            string backupExe, string restartArgs)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("@echo off");
+            sb.AppendLine("chcp 65001 >nul");
+            sb.AppendLine(":waitloop");
+            sb.AppendLine("tasklist /FI \"PID eq " + pid + "\" 2>nul | find \"" + pid + "\" >nul");
+            sb.AppendLine("if not errorlevel 1 (timeout /t 1 /nobreak >nul & goto waitloop)");
+            sb.AppendLine("copy /y \"" + currentExe + "\" \"" + backupExe + "\" >nul");
+            sb.AppendLine("copy /y \"" + newExe + "\" \"" + currentExe + "\" >nul");
+            sb.AppendLine("if errorlevel 1 goto rollback");
+            sb.AppendLine("for %%A in (\"" + currentExe + "\") do if %%~zA==0 goto rollback");
+            sb.AppendLine("goto launch");
+            sb.AppendLine(":rollback");
+            sb.AppendLine("copy /y \"" + backupExe + "\" \"" + currentExe + "\" >nul");
+            sb.AppendLine(":launch");
+            sb.AppendLine("start \"\" \"" + currentExe + "\" " + restartArgs);
+            sb.AppendLine("del \"" + newExe + "\" >nul 2>nul");
+            sb.AppendLine("del \"%~f0\" >nul 2>nul");
+            return sb.ToString();
+        }
+
+        public class CheckResult
+        {
+            public bool HasUpdate;
+            public Manifest Manifest;
+            public string Message = "";
+            public bool NetworkFailed;
+        }
+
+        // 拉清单判断有没有新版；无网络静默（NetworkFailed=true，调用方自动检查时不打扰）
+        public static CheckResult CheckForUpdate()
+        {
+            var r = new CheckResult();
+            try
+            {
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                string json;
+                using (var client = new WebClient())
+                {
+                    client.Headers.Add("User-Agent", "VoiceModeSwitcher/" + CurrentVersion);
+                    client.Headers.Add("Cache-Control", "no-cache");
+                    json = client.DownloadString(ManifestUrl);
+                }
+                r.Manifest = ParseManifest(json);
+                if (r.Manifest == null)
+                {
+                    r.Message = "更新清单读不懂，先不更新。";
+                    Log.Write("自动更新：清单解析失败");
+                    return r;
+                }
+                r.HasUpdate = IsNewer(r.Manifest.Version, CurrentVersion);
+                r.Message = r.HasUpdate
+                    ? "发现新版 v" + r.Manifest.Version + "，正在下载更新…"
+                    : "已经是最新版 " + DisplayVersion + "。";
+                Log.Write("自动更新检查：清单版本=" + r.Manifest.Version + " 当前=" + CurrentVersion +
+                          " 有新版=" + r.HasUpdate);
+                return r;
+            }
+            catch (Exception ex)
+            {
+                r.NetworkFailed = true;
+                r.Message = "检查更新失败（网络问题），先不更新。";
+                Log.Write("自动更新检查失败: " + ex.Message);
+                return r;
+            }
+        }
+
+        // 下载新版到临时文件并校验哈希；校验不过删掉文件、返回 null
+        public static string DownloadAndVerify(Manifest m, out string message)
+        {
+            message = "";
+            try
+            {
+                string dir = Path.Combine(AppConfig.ConfigDir, "update");
+                Directory.CreateDirectory(dir);
+                string path = Path.Combine(dir, "VoiceModeSwitcher-" + m.Version + ".exe");
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                using (var client = new WebClient())
+                {
+                    client.Headers.Add("User-Agent", "VoiceModeSwitcher/" + CurrentVersion);
+                    client.DownloadFile(m.DownloadUrl, path);
+                }
+                if (!VerifyHash(path, m.Sha256))
+                {
+                    Log.Write("自动更新：下载文件哈希校验失败，已删除不安装");
+                    try { File.Delete(path); } catch { }
+                    message = "新版下载好了但校验没通过，为安全不安装。请稍后再试。";
+                    return null;
+                }
+                Log.Write("自动更新：新版下载并校验通过 " + path);
+                return path;
+            }
+            catch (Exception ex)
+            {
+                Log.Write("自动更新下载失败: " + ex.Message);
+                message = "新版下载失败（网络问题），先不更新。";
+                return null;
+            }
+        }
+
+        // 目录可写才替换（装在 Program Files 又没权限时别退出软件，提示手动更新）
+        public static bool DirectoryWritable(string dir)
+        {
+            try
+            {
+                string probe = Path.Combine(dir, ".vms-update-probe-" + Guid.NewGuid().ToString("N"));
+                File.WriteAllText(probe, "ok");
+                File.Delete(probe);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        // 写替换脚本并启动；成功后调用方保存配置并退出，脚本完成替换+重启
+        public static bool LaunchUpdater(string newExePath, string restartArgs, out string message)
+        {
+            message = "";
+            try
+            {
+                string currentExe = Application.ExecutablePath;
+                string dir = Path.GetDirectoryName(currentExe);
+                if (!DirectoryWritable(dir))
+                {
+                    message = "软件所在文件夹没写权限，自动更新不了。请手动下载新版覆盖，或把软件移到桌面/文档文件夹。";
+                    Log.Write("自动更新：目录不可写 " + dir);
+                    return false;
+                }
+                string backupExe = currentExe + ".bak";
+                string scriptPath = Path.Combine(AppConfig.ConfigDir, "update", "apply-update.bat");
+                Directory.CreateDirectory(Path.GetDirectoryName(scriptPath));
+                File.WriteAllText(scriptPath,
+                    BuildUpdateScript(Process.GetCurrentProcess().Id, currentExe, newExePath,
+                        backupExe, restartArgs),
+                    new UTF8Encoding(false));
+                var psi = new ProcessStartInfo("cmd.exe", "/c \"" + scriptPath + "\"")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                Process.Start(psi);
+                Log.Write("自动更新：替换脚本已启动，软件即将退出重启");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Write("自动更新启动替换失败: " + ex.Message);
+                message = "自动更新启动失败，先继续用当前版。";
+                return false;
+            }
+        }
+    }
+
     public static class SelfTest
     {
         private static int failures;
@@ -8063,6 +8443,63 @@ namespace VoiceModeSwitcher
                 try { File.Delete(tmpWin); } catch { }
             }
 
+
+            // ---- v2.6 自动更新 ----
+            {
+                Check(AutoUpdater.CompareVersions("2.6.0", "2.5.0") > 0, "v26新版大于旧版");
+                Check(AutoUpdater.CompareVersions("2.6", "2.6.0") == 0, "v26段数不同补零相等");
+                Check(AutoUpdater.CompareVersions("v2.10.0", "2.9.9") > 0, "v26版本号按数字比不按字符串");
+                Check(AutoUpdater.CompareVersions("2.5.9", "2.6.0") < 0, "v26旧版小于新版");
+                Check(AutoUpdater.IsNewer("2.7.0", AutoUpdater.CurrentVersion), "v26清单新版判定更新");
+                Check(!AutoUpdater.IsNewer(AutoUpdater.CurrentVersion, AutoUpdater.CurrentVersion),
+                      "v26同版不重复更新");
+                string goodSha = new string('a', 64);
+                var manifest = AutoUpdater.ParseManifest(
+                    "{\"version\":\"2.7.0\",\"download_url\":\"https://github.com/yixiulab/VoiceModeSwitcher/raw/main/VoiceModeSwitcher.exe\",\"sha256\":\"" + goodSha + "\",\"notes\":\"测试\"}");
+                Check(manifest != null && manifest.Version == "2.7.0" && manifest.Sha256 == goodSha,
+                      "v26清单解析正常");
+                Check(AutoUpdater.ParseManifest("{\"version\":\"2.7.0\"}") == null,
+                      "v26清单缺哈希拒绝更新");
+                Check(AutoUpdater.ParseManifest(
+                    "{\"version\":\"2.7.0\",\"download_url\":\"https://evil.example.com/yixiulab/VoiceModeSwitcher/x.exe\",\"sha256\":\"" + goodSha + "\"}") == null,
+                      "v26清单指向非GitHub拒绝更新");
+                Check(AutoUpdater.ParseManifest("不是json") == null, "v26清单乱码拒绝更新");
+                Check(AutoUpdater.IsTrustedDownloadUrl(AutoUpdater.DefaultDownloadUrl),
+                      "v26官方下载地址可信");
+                Check(!AutoUpdater.IsTrustedDownloadUrl("http://github.com/yixiulab/VoiceModeSwitcher/raw/main/VoiceModeSwitcher.exe"),
+                      "v26非https拒绝");
+                string tmpExe = Path.Combine(Path.GetTempPath(), "vms-selftest-update-" + Guid.NewGuid().ToString("N") + ".exe");
+                File.WriteAllBytes(tmpExe, new byte[] { 1, 2, 3, 4, 5 });
+                string realSha = AutoUpdater.Sha256OfFile(tmpExe);
+                Check(AutoUpdater.VerifyHash(tmpExe, realSha), "v26哈希校验通过");
+                Check(AutoUpdater.VerifyHash(tmpExe, realSha.ToUpperInvariant()), "v26哈希大小写不敏感");
+                Check(!AutoUpdater.VerifyHash(tmpExe, goodSha), "v26哈希不一致拒绝安装");
+                Check(!AutoUpdater.VerifyHash(tmpExe + ".不存在", realSha), "v26文件不存在校验失败");
+                try { File.Delete(tmpExe); } catch { }
+                Check(AutoUpdater.ShouldRollback(false, 1000), "v26复制失败回滚旧版");
+                Check(AutoUpdater.ShouldRollback(true, 0), "v26新文件为空回滚旧版");
+                Check(!AutoUpdater.ShouldRollback(true, 1000), "v26替换成功不回滚");
+                string script = AutoUpdater.BuildUpdateScript(1234,
+                    @"C:\软件\VoiceModeSwitcher.exe", @"C:\Temp\new.exe",
+                    @"C:\软件\VoiceModeSwitcher.exe.bak", "--updated 2.7.0");
+                Check(script.Contains("VoiceModeSwitcher.exe.bak") && script.Contains(":rollback") &&
+                      script.Contains("--updated 2.7.0") && script.Contains("1234"),
+                      "v26替换脚本含备份回滚重启");
+                Check(AutoUpdater.CheckDue(DateTime.MinValue, DateTime.UtcNow), "v26没查过立即查");
+                Check(!AutoUpdater.CheckDue(DateTime.UtcNow.AddHours(-1), DateTime.UtcNow),
+                      "v26一小时前查过不重复查");
+                Check(AutoUpdater.CheckDue(DateTime.UtcNow.AddHours(-25), DateTime.UtcNow),
+                      "v26超过一天再查");
+                string tmpCfgU = Path.Combine(Path.GetTempPath(), "vms-selftest-upd-" + Guid.NewGuid().ToString("N") + ".ini");
+                var cfgU = new AppConfig { AutoUpdate = false, LastUpdateCheckTicks = 123456789 };
+                cfgU.SaveTo(tmpCfgU);
+                var loadedU = AppConfig.LoadFrom(tmpCfgU);
+                Check(!loadedU.AutoUpdate && loadedU.LastUpdateCheckTicks == 123456789,
+                      "v26自动更新开关与检查时间配置存取");
+                Check(new AppConfig().AutoUpdate, "v26自动更新默认开");
+                try { File.Delete(tmpCfgU); } catch { }
+            }
+
             Console.WriteLine(failures == 0 ? "SELFTEST ALL PASS" : "SELFTEST FAILURES=" + failures);
             return failures == 0 ? 0 : 1;
         }
@@ -8085,14 +8522,19 @@ namespace VoiceModeSwitcher
                 }
             }
             bool startInTray = false;
-            foreach (string a in args) if (a == "--tray") startInTray = true;
+            string updatedFrom = "";
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i] == "--tray") startInTray = true;
+                if (args[i] == "--updated" && i + 1 < args.Length) updatedFrom = args[i + 1];
+            }
             FreeConsole();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             var cfg = AppConfig.Load();
             var vm = new VoicemeeterClient();
             bool connected = vm.Connect();
-            Log.Write("启动 connected=" + connected + " type=" + vm.VoicemeeterType + " err=" + vm.LastError);
+            Log.Write("启动 版本=" + AutoUpdater.CurrentVersion + " connected=" + connected + " type=" + vm.VoicemeeterType + " err=" + vm.LastError);
             // 设备匹配自检：麦克风不在强制向导重选；耳机不在不弹向导，
             // A1 自动修复会改选已连接耳机/音箱（原耳机插回自动切回），托盘常驻不打扰。
             if (connected && cfg.WizardDone)
@@ -8107,7 +8549,7 @@ namespace VoiceModeSwitcher
                 else if (!spkOk)
                     Log.Write("已保存耳机不在，A1 自动修复将改选已连接设备，不弹向导");
             }
-            using (var form = new MainForm(vm, cfg, startInTray))
+            using (var form = new MainForm(vm, cfg, startInTray, updatedFrom))
             {
                 Application.Run(form);
             }
