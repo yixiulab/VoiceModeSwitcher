@@ -1,4 +1,4 @@
-// 一键声音模式 v2.2（窗口分辨率适配 + A1 输出失效自动修复 + 多设备透明评分、耳麦配对、拿不准先确认） — Voicemeeter Banana 三模式切换（翻译 / 正常 / 共享）
+// 一键声音模式 v2.3（Teams 自动指派 + 窗口分辨率适配 + A1 输出失效自动修复 + 多设备透明评分、耳麦配对、拿不准先确认） — Voicemeeter Banana 三模式切换（翻译 / 正常 / 共享）
 // C# WinForms, .NET Framework, 零第三方依赖。Remote API / CoreAudio 全部手写互操作。
 using System;
 using System.Collections.Generic;
@@ -807,13 +807,14 @@ namespace VoiceModeSwitcher
 
     // 按软件自动指派音频设备（用户定版用法）：
     // 翻译时用桌面 WhatsApp + 网页 WhatsApp(Chrome)，共享不用翻译、可能用 WhatsApp 或别的软件，两者独立。
-    // 桌面 WhatsApp：输出恒指 AUX（对方声音进 Strip4），输入恒指 Out B1，三个模式都一样。
+    // 桌面 WhatsApp / Microsoft Teams：输出恒指 AUX（对方声音进 Strip4），输入恒指 Out B1，三个模式都一样。
+    // Teams 内部设备名与 Windows 不一致（Out 7/Out 6、两个同名扬声器），靠按应用指派端点 ID 精确区分，不靠显示名。
     // Chrome/Edge：翻译模式输出指 AUX（网页版 WhatsApp 对方声音进 Strip4→B2→翻译软件）；
     //             正常/共享输出指 Voicemeeter Input（网页声音走 Strip3，共享时 B1 发给对方）；输入恒指 Out B1。
     // 注意：同浏览器里通话和网页声没法分开，共享网页声音给 WhatsApp 对方时用桌面 WhatsApp 通话 + Chrome 放网页。
     public static class AppAudioRouting
     {
-        public enum AppKind { Other = 0, WhatsAppDesktop = 1, Browser = 2 }
+        public enum AppKind { Other = 0, WhatsAppDesktop = 1, Browser = 2, Teams = 3 }
         public enum EndpointTarget { Aux = 0, VoicemeeterInput = 1, OutB1 = 2 }
 
         public static AppKind ClassifyProcess(string processName)
@@ -822,10 +823,12 @@ namespace VoiceModeSwitcher
             string n = processName.ToLowerInvariant();
             if (n.EndsWith(".exe")) n = n.Substring(0, n.Length - 4);
             if (n == "chrome" || n == "msedge") return AppKind.Browser;
+            if (n == "ms-teams" || n == "teams") return AppKind.Teams; // 新版 ms-teams.exe / 旧版 Teams.exe
             if (n.StartsWith("whatsapp")) return AppKind.WhatsAppDesktop; // WhatsApp / WhatsApp.Root / WhatsAppBeta 等变体
             return AppKind.Other;
         }
         public static EndpointTarget WhatsAppOutputTarget(VoiceMode mode) { return EndpointTarget.Aux; }
+        public static EndpointTarget TeamsOutputTarget(VoiceMode mode) { return EndpointTarget.Aux; }
         public static EndpointTarget BrowserOutputTarget(VoiceMode mode)
         {
             return mode == VoiceMode.Translate ? EndpointTarget.Aux : EndpointTarget.VoicemeeterInput;
@@ -844,10 +847,10 @@ namespace VoiceModeSwitcher
             return VirtualDevices.IsOutB1(friendlyName);
         }
 
-        // 三个要常驻监测的应用组：桌面 WhatsApp / Chrome / Edge 分开汇报、分开指派
-        public enum AppGroup { WhatsAppDesktop = 0, Chrome = 1, Edge = 2 }
+        // 四个要常驻监测的应用组：桌面 WhatsApp / Chrome / Edge / Teams 分开汇报、分开指派
+        public enum AppGroup { WhatsAppDesktop = 0, Chrome = 1, Edge = 2, Teams = 3 }
         public static readonly AppGroup[] AllGroups = new AppGroup[]
-            { AppGroup.WhatsAppDesktop, AppGroup.Chrome, AppGroup.Edge };
+            { AppGroup.WhatsAppDesktop, AppGroup.Chrome, AppGroup.Edge, AppGroup.Teams };
         public static bool GroupOfProcess(string processName, out AppGroup group)
         {
             group = AppGroup.Chrome;
@@ -857,16 +860,19 @@ namespace VoiceModeSwitcher
             if (n == "chrome") { group = AppGroup.Chrome; return true; }
             if (n == "msedge") { group = AppGroup.Edge; return true; }
             if (n.StartsWith("whatsapp")) { group = AppGroup.WhatsAppDesktop; return true; }
+            if (n == "ms-teams" || n == "teams") { group = AppGroup.Teams; return true; }
             return false;
         }
         public static string GroupLabel(AppGroup g)
         {
             return g == AppGroup.WhatsAppDesktop ? "桌面 WhatsApp"
-                 : g == AppGroup.Chrome ? "Chrome 网页版" : "Edge 网页版";
+                 : g == AppGroup.Chrome ? "Chrome 网页版"
+                 : g == AppGroup.Edge ? "Edge 网页版" : "Microsoft Teams";
         }
         public static EndpointTarget OutputTarget(AppGroup g, VoiceMode mode)
         {
-            return g == AppGroup.WhatsAppDesktop ? WhatsAppOutputTarget(mode) : BrowserOutputTarget(mode);
+            return g == AppGroup.WhatsAppDesktop ? WhatsAppOutputTarget(mode)
+                 : g == AppGroup.Teams ? TeamsOutputTarget(mode) : BrowserOutputTarget(mode);
         }
 
         public class Result
@@ -1061,21 +1067,30 @@ namespace VoiceModeSwitcher
 
         // ---- 真机指派：解析端点 -> SetPersisted -> GetPersisted 读回验证 ----
         private static CoreAudio.Endpoint cachedAux, cachedVin, cachedB1;
+        // 纯函数（可测）：按 MatchText（友好名+设备描述+接口名）解析三端点。
+        // 同名端点（如 Teams 里两个「扬声器 VAIO」）靠描述里的 AUX 区分，最终指派按端点 Id 下发。
+        public static bool ResolveFromLists(List<CoreAudio.Endpoint> render,
+            List<CoreAudio.Endpoint> capture, out CoreAudio.Endpoint aux,
+            out CoreAudio.Endpoint vin, out CoreAudio.Endpoint b1)
+        {
+            aux = vin = b1 = null;
+            foreach (var e in render ?? new List<CoreAudio.Endpoint>())
+            {
+                if (EndpointMatchesTarget(e.MatchText, EndpointTarget.Aux)) aux = e;
+                else if (EndpointMatchesTarget(e.MatchText, EndpointTarget.VoicemeeterInput)) vin = e;
+            }
+            foreach (var e in capture ?? new List<CoreAudio.Endpoint>())
+                if (EndpointMatchesTarget(e.MatchText, EndpointTarget.OutB1)) b1 = e;
+            return aux != null && vin != null && b1 != null;
+        }
         private static bool ResolveEndpoints(out CoreAudio.Endpoint aux,
             out CoreAudio.Endpoint vin, out CoreAudio.Endpoint b1, out string missing)
         {
             if (cachedAux == null || cachedVin == null || cachedB1 == null)
             {
-                var render = CoreAudio.ListEndpoints(CoreAudio.ERender);
-                var capture = CoreAudio.ListEndpoints(CoreAudio.ECapture);
-                cachedAux = cachedVin = cachedB1 = null;
-                foreach (var e in render)
-                {
-                    if (EndpointMatchesTarget(e.FriendlyName, EndpointTarget.Aux)) cachedAux = e;
-                    else if (EndpointMatchesTarget(e.FriendlyName, EndpointTarget.VoicemeeterInput)) cachedVin = e;
-                }
-                foreach (var e in capture)
-                    if (EndpointMatchesTarget(e.FriendlyName, EndpointTarget.OutB1)) cachedB1 = e;
+                ResolveFromLists(CoreAudio.ListEndpoints(CoreAudio.ERender),
+                    CoreAudio.ListEndpoints(CoreAudio.ECapture),
+                    out cachedAux, out cachedVin, out cachedB1);
             }
             aux = cachedAux; vin = cachedVin; b1 = cachedB1;
             missing = (aux == null ? "Voicemeeter AUX Input " : "") +
@@ -1124,7 +1139,7 @@ namespace VoiceModeSwitcher
             if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
             return string.Equals(a.Trim(), b.Trim(), StringComparison.OrdinalIgnoreCase);
         }
-        // 枚举当前三组应用进程（+ SpeechTranslate 是否运行，供常驻静音跟随）
+        // 枚举当前四组应用进程（+ SpeechTranslate 是否运行，供常驻静音跟随）
         public static Dictionary<AppGroup, List<int>> CollectAppPids(out bool translatorRunning)
         {
             var map = new Dictionary<AppGroup, List<int>>();
@@ -1896,20 +1911,26 @@ namespace VoiceModeSwitcher
         {
             public string Id = "";
             public string FriendlyName = "";
+            // 设备描述/接口名：同名端点靠它区分（如两个「扬声器 (VB-Audio Voicemeeter VAIO)」，
+            // 描述分别是 Voicemeeter VAIO 与 Voicemeeter AUX VAIO），指派最终按 Id 精确下发。
+            public string DeviceDesc = "";
+            public string InterfaceName = "";
             public int Flow;
+            public string MatchText
+            { get { return FriendlyName + " " + DeviceDesc + " " + InterfaceName; } }
         }
 
         private static IMMDeviceEnumerator Enumerator()
         {
             return (IMMDeviceEnumerator)new MMDeviceEnumerator();
         }
-        private static string FriendlyName(IMMDevice device)
+        private static string EndpointProperty(IMMDevice device, string fmtid, uint pid)
         {
             IPropertyStore store = null;
             try
             {
                 if (device.OpenPropertyStore(0, out store) != 0) return "";
-                var key = new PROPERTYKEY { fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), pid = 14 };
+                var key = new PROPERTYKEY { fmtid = new Guid(fmtid), pid = pid };
                 PROPVARIANT value;
                 if (store.GetValue(ref key, out value) != 0) return "";
                 if (value.vt == 31 && value.pointerValue != IntPtr.Zero) // VT_LPWSTR
@@ -1918,6 +1939,11 @@ namespace VoiceModeSwitcher
             }
             catch { return ""; }
             finally { if (store != null) Marshal.ReleaseComObject(store); }
+        }
+        private static string FriendlyName(IMMDevice device)
+        {
+            // PKEY_Device_FriendlyName
+            return EndpointProperty(device, "a45c254e-df1c-4efd-8020-67d146a850e0", 14);
         }
         public static List<Endpoint> ListEndpoints(int flow)
         {
@@ -1937,7 +1963,15 @@ namespace VoiceModeSwitcher
                         string id;
                         if (col.Item(i, out dev) != 0) continue;
                         dev.GetId(out id);
-                        list.Add(new Endpoint { Id = id ?? "", FriendlyName = FriendlyName(dev), Flow = flow });
+                        list.Add(new Endpoint
+                        {
+                            Id = id ?? "",
+                            FriendlyName = FriendlyName(dev),
+                            // PKEY_Device_DeviceDesc / PKEY_DeviceInterface_FriendlyName
+                            DeviceDesc = EndpointProperty(dev, "a45c254e-df1c-4efd-8020-67d146a850e0", 2),
+                            InterfaceName = EndpointProperty(dev, "026e516e-b814-414b-83cd-856d6fef4822", 2),
+                            Flow = flow
+                        });
                     }
                     finally { if (dev != null) Marshal.ReleaseComObject(dev); }
                 }
@@ -2514,7 +2548,7 @@ namespace VoiceModeSwitcher
         public const string CablePageUrl = "https://vb-audio.com/Cable/";
         public class Preflight
         {
-            public bool Banana, Line1, SpeechTranslate, WhatsApp, Chrome, Edge, HasMic, HasHeadphone;
+            public bool Banana, Line1, SpeechTranslate, WhatsApp, Chrome, Edge, Teams, HasMic, HasHeadphone;
             public int MicCount, SpeakerCount;
             public bool MissingInstallable { get { return !Banana || !Line1; } }
             public List<string> Lines()
@@ -2528,6 +2562,7 @@ namespace VoiceModeSwitcher
                 lines.Add((WhatsApp ? "✔" : "⚠ 未检测到") + " 桌面 WhatsApp（只检测，不强制安装；网页版也可）");
                 lines.Add((Chrome ? "✔" : "⚠ 未检测到") + " Chrome（只检测，不强制安装）");
                 lines.Add((Edge ? "✔" : "⚠ 未检测到") + " Edge（只检测，不强制安装）");
+                lines.Add((Teams ? "✔" : "⚠ 未检测到") + " Microsoft Teams（只检测，不强制安装；打开后自动指派）");
                 lines.Add((HasMic ? "✔" : "✘ 缺") + " 麦克风（检测到 " + MicCount + " 台真实麦克风）");
                 lines.Add((HasHeadphone ? "✔" : "⚠") + " 耳机/音箱（检测到 " + SpeakerCount + " 台" +
                     (HasHeadphone ? "，含耳机" : "，没检测到耳机，翻译时请戴耳机防回环") + "）");
@@ -2535,12 +2570,13 @@ namespace VoiceModeSwitcher
             }
         }
         public static Preflight BuildPreflight(bool banana, bool line1, bool speechTranslate,
-            bool whatsapp, bool chrome, bool edge, int micCount, int speakerCount, bool hasHeadphone)
+            bool whatsapp, bool chrome, bool edge, int micCount, int speakerCount, bool hasHeadphone,
+            bool teams = false)
         {
             return new Preflight
             {
                 Banana = banana, Line1 = line1, SpeechTranslate = speechTranslate,
-                WhatsApp = whatsapp, Chrome = chrome, Edge = edge,
+                WhatsApp = whatsapp, Chrome = chrome, Edge = edge, Teams = teams,
                 MicCount = micCount, SpeakerCount = speakerCount,
                 HasMic = micCount > 0, HasHeadphone = hasHeadphone
             };
@@ -2711,6 +2747,16 @@ namespace VoiceModeSwitcher
                 @"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe",
                 @"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe");
         }
+        public static bool TeamsInstalled()
+        {
+            // 新版 ms-teams.exe（MSIX 包 MSTeams）与旧版 Teams.exe（%LOCALAPPDATA%\Microsoft\Teams）都覆盖
+            return ProcessRunning("ms-teams") || ProcessRunning("teams") ||
+                RegistryAppPathExists("ms-teams.exe") || RegistryAppPathExists("Teams.exe") ||
+                AnyPathExists(
+                    @"%LOCALAPPDATA%\Microsoft\Teams\current\Teams.exe",
+                    @"%LOCALAPPDATA%\Packages\MSTeams_8wekyb3d8bbwe",
+                    @"%ProgramFiles%\WindowsApps\MSTeams_8wekyb3d8bbwe");
+        }
         // 下载官方 ZIP -> 解压 -> 管理员引导安装。失败/拒绝权限返回人话原因，绝不假装装好。
         public static bool DownloadAndInstall(bool banana, out string message)
         {
@@ -2723,7 +2769,7 @@ namespace VoiceModeSwitcher
                 string html;
                 using (var client = new WebClient())
                 {
-                    client.Headers.Add("User-Agent", "VoiceModeSwitcher/2.1");
+                    client.Headers.Add("User-Agent", "VoiceModeSwitcher/2.3");
                     html = client.DownloadString(pageUrl);
                 }
                 string zipUrl = ParseOfficialDownloadUrl(html, pattern);
@@ -2744,7 +2790,7 @@ namespace VoiceModeSwitcher
                 Log.Write("下载官方组件 " + label + " 来源=" + zipUrl);
                 using (var client = new WebClient())
                 {
-                    client.Headers.Add("User-Agent", "VoiceModeSwitcher/2.1");
+                    client.Headers.Add("User-Agent", "VoiceModeSwitcher/2.3");
                     client.DownloadFile(zipUrl, zipPath);
                 }
                 string extractDir = Path.Combine(workDir, "extracted");
@@ -3093,7 +3139,7 @@ namespace VoiceModeSwitcher
         private CheckBox autoStartCheck;
         private bool updating;
         private int lastRoutingMode = -1; // 按软件指派只在模式变化时立即执行，避免拖滑杆反复调用
-        // 常驻监测：WhatsApp/Chrome/Edge 打开或开始出声就自动指派，失败自动重试
+        // 常驻监测：WhatsApp/Chrome/Edge/Teams 打开或开始出声就自动指派，失败自动重试
         private readonly AppAudioRouting.AppMonitor appMonitor = new AppAudioRouting.AppMonitor();
         // A1 输出失效自动修复（节流/黑名单/切回状态都在修复器里，常驻监测共用一个实例）
         private readonly A1OutputRepairer a1Repairer = new A1OutputRepairer();
@@ -3377,9 +3423,9 @@ namespace VoiceModeSwitcher
                     muteNote = "（请先打开 SpeechTranslate，它打开后自动生效）";
                 else if (hit < 0) muteNote = "（SpeechTranslate 进程静音失败，请手动暂停它）";
             }
-            // 按软件指派：桌面 WhatsApp 输出恒 AUX；Chrome/Edge 翻译模式 AUX、正常/共享回 Voicemeeter Input。
+            // 按软件指派：桌面 WhatsApp/Teams 输出恒 AUX；Chrome/Edge 翻译模式 AUX、正常/共享回 Voicemeeter Input。
             // 只在模式变化（或刚打开软件/向导后）执行一次。
-            // 整套切换：Voicemeeter 路由（上面）+ SpeechTranslate 静音/解除（上面）+ WhatsApp/Chrome/Edge 指派（这里）
+            // 整套切换：Voicemeeter 路由（上面）+ SpeechTranslate 静音/解除（上面）+ WhatsApp/Chrome/Edge/Teams 指派（这里）
             string routingNote = "";
             bool routingFailed = false;
             if ((int)cfg.Mode != lastRoutingMode)
@@ -3490,7 +3536,7 @@ namespace VoiceModeSwitcher
                 try
                 {
                     trayIcon.ShowBalloonTip(3000, "一键声音模式",
-                        "已收进托盘，WhatsApp/Chrome/Edge 打开后会自动配置。右键托盘图标可退出。",
+                        "已收进托盘，WhatsApp/Chrome/Edge/Teams 打开后会自动配置。右键托盘图标可退出。",
                         ToolTipIcon.Info);
                 }
                 catch { }
@@ -3520,7 +3566,7 @@ namespace VoiceModeSwitcher
             monitorTimer = new System.Windows.Forms.Timer { Interval = 2500 };
             monitorTimer.Tick += (s, e) => MonitorTick();
             monitorTimer.Start();
-            Log.Write("常驻监测已启动（WhatsApp/Chrome/Edge，2.5 秒一轮）");
+            Log.Write("常驻监测已启动（WhatsApp/Chrome/Edge/Teams，2.5 秒一轮）");
         }
         // 一轮监测：枚举应用进程 -> 有未指派的才枚举音频会话 -> 状态机指派/重试。
         // SpeechTranslate 刚打开时也立刻按当前模式静音/解除，整套状态不残留。
@@ -3607,15 +3653,16 @@ namespace VoiceModeSwitcher
                 "   扬声器 = 你的耳机\r\n" +
                 "   Messenger 输入设备 = Line 1 (Virtual Audio Cable)\r\n" +
                 "   Messenger 输出设备 = Voicemeeter Out B2\r\n\r\n" +
-                "3. WhatsApp 与浏览器声音由本软件自动指派，不用你设：\r\n" +
-                "   桌面 WhatsApp：输出永远指 Voicemeeter AUX Input，输入指 Out B1，三个模式都一样。\r\n" +
+                "3. WhatsApp、Teams 与浏览器声音由本软件自动指派，不用你设：\r\n" +
+                "   桌面 WhatsApp / Microsoft Teams：输出永远指 Voicemeeter AUX Input，输入指 Out B1，三个模式都一样。\r\n" +
+                "   Teams 里面设备名对不上不用管，本软件按端点自动指派，不用在 Teams 里选。\r\n" +
                 "   Chrome/Edge：翻译模式输出指 AUX（网页版 WhatsApp 对方声音进翻译软件）；\r\n" +
                 "   正常/共享模式输出指 Voicemeeter Input（网页声音走网页路，共享时发给对方）；输入指 Out B1。\r\n" +
                 "   切模式时整套自动跟着切（Voicemeeter 路由、指派、翻译软件静音/解除一起切）。\r\n" +
-                "   本软件常驻托盘监测：WhatsApp/Chrome/Edge 没打开也没关系，打开或开始通话后自动配置，\r\n" +
+                "   本软件常驻托盘监测：WhatsApp/Chrome/Edge/Teams 没打开也没关系，打开或开始通话后自动配置，\r\n" +
                 "   失败会自动重试，你不用去音量合成器手动改。勾上「开机自动启动」后开机自动常驻。\r\n\r\n" +
                 "4. 共享网页声音给 WhatsApp 对方时：用桌面 WhatsApp 通话 + Chrome 放网页。\r\n" +
-                "   同一个浏览器里通话和网页声没法分开。其他会议软件手动这样选：\r\n" +
+                "   同一个浏览器里通话和网页声没法分开。Teams 已自动指派；其他会议软件手动这样选：\r\n" +
                 "   麦克风 = Voicemeeter Out B1，扬声器 = Voicemeeter AUX Input。\r\n" +
                 "   自动指派失败时软件会自动重试并在状态条写明原因，一般不用你动手。\r\n\r\n" +
                 "5. Windows 默认设备：输出 Voicemeeter Input，输入 Voicemeeter Out B1。\r\n" +
@@ -3867,7 +3914,8 @@ namespace VoiceModeSwitcher
             return ComponentSetup.BuildPreflight(
                 vm.Available, vcheck.Line1, ComponentSetup.SpeechTranslateInstalled(),
                 ComponentSetup.WhatsAppInstalled(), ComponentSetup.ChromeInstalled(),
-                ComponentSetup.EdgeInstalled(), mics.Count, spks.Count, hasHeadphone);
+                ComponentSetup.EdgeInstalled(), mics.Count, spks.Count, hasHeadphone,
+                ComponentSetup.TeamsInstalled());
         }
         // 缺 Banana/Line 1 时一键从 VB-Audio 官方站下载并管理员引导安装；保存进度+开机自启，重启后自动续跑。
         private bool InstallMissingComponents(ComponentSetup.Preflight preflight, List<string> lines)
@@ -4235,7 +4283,7 @@ namespace VoiceModeSwitcher
                 if (DeviceMatcher.IsVirtual(e.FriendlyName)) virtualCount++;
             foreach (DeviceInfo d in outputs)
                 if (!DeviceMatcher.IsVirtual(d.Name) && DeviceMatcher.IsDisplaySpeaker(d.Name)) displayCount++;
-            bool whatsappRunning = false, browserRunning = false;
+            bool whatsappRunning = false, browserRunning = false, teamsRunning = false;
             try
             {
                 foreach (Process proc in Process.GetProcesses())
@@ -4245,6 +4293,7 @@ namespace VoiceModeSwitcher
                         var kind = AppAudioRouting.ClassifyProcess(proc.ProcessName);
                         if (kind == AppAudioRouting.AppKind.WhatsAppDesktop) whatsappRunning = true;
                         else if (kind == AppAudioRouting.AppKind.Browser) browserRunning = true;
+                        else if (kind == AppAudioRouting.AppKind.Teams) teamsRunning = true;
                     }
                     catch { }
                     finally { proc.Dispose(); }
@@ -4253,7 +4302,8 @@ namespace VoiceModeSwitcher
             catch { }
             lines.Add("运行状态：SpeechTranslate " + (TranslatorProcess.FindRunningExeName() != null ? "✔运行中" : "未运行（打开后自动生效）") +
                       "；桌面 WhatsApp " + (whatsappRunning ? "✔运行中" : "未运行") +
-                      "；Chrome/Edge " + (browserRunning ? "✔运行中" : "未运行"));
+                      "；Chrome/Edge " + (browserRunning ? "✔运行中" : "未运行") +
+                      "；Teams " + (teamsRunning ? "✔运行中" : "未运行"));
             lines.Add("检测到麦克风 " + micCandidates.Count + " 台、耳机/音箱 " + speakerCandidates.Count + " 台");
             // A1 失效预检：为空/断开/打不开（含蓝牙耳机采样率/独占）先明说，一键配置自动改选修复
             string a1Current; bool a1ReadOk = vm.GetString("Bus[0].Device.name", out a1Current);
@@ -4380,7 +4430,7 @@ namespace VoiceModeSwitcher
             lines.Add(ConfigureTranslatorStep(mic, speaker, out translatorOk));
             if (!translatorOk) allOk = false;
 
-            // 按应用指派：桌面 WhatsApp 输出恒 AUX；Chrome/Edge 翻译模式 AUX（网页版 WhatsApp）
+            // 按应用指派：桌面 WhatsApp/Teams 输出恒 AUX；Chrome/Edge 翻译模式 AUX（网页版 WhatsApp）
             var routing = AppAudioRouting.ApplyForMode(VoiceMode.Translate);
             lines.AddRange(routing.Lines);
             if (routing.AnyFailure) allOk = false;
@@ -4397,7 +4447,7 @@ namespace VoiceModeSwitcher
             cfg.Save();
             if (baseOk) ComponentSetup.InstallState.Clear();
             lines.Add("没打开的应用打开后会自动配置，不用手动改。");
-            lines.Add("下一步：戴上耳机，点主界面「翻译模式」，打开 WhatsApp 打电话就能用；" +
+            lines.Add("下一步：戴上耳机，点主界面「翻译模式」，打开 WhatsApp 或 Teams 打电话就能用；" +
                       "不确定麦克风/耳机对不对，点上面「测试麦克风」说一句话、「播放耳机测试音」听一下。");
             SetResult(string.Join("\r\n", lines.ToArray()), !allOk);
             Log.Write("一键配置完成 mic=" + mic.Name + " speaker=" + speaker.Name + " baseOk=" + baseOk + " defaultsOk=" + defaultsOk + " translator=" + cfg.TranslatorExe);
@@ -6236,6 +6286,44 @@ namespace VoiceModeSwitcher
                   !AppAudioRouting.EndpointMatchesTarget("Voicemeeter AUX Input (VB-Audio Voicemeeter VAIO)",
                     AppAudioRouting.EndpointTarget.VoicemeeterInput),
                 "端点匹配Voicemeeter Input不混AUX");
+            // v2.3 Teams：新旧进程名、输出三模式恒 AUX、输入恒 B1
+            Check(AppAudioRouting.ClassifyProcess("ms-teams.exe") == AppAudioRouting.AppKind.Teams &&
+                  AppAudioRouting.ClassifyProcess("Teams.exe") == AppAudioRouting.AppKind.Teams &&
+                  AppAudioRouting.ClassifyProcess("teams") == AppAudioRouting.AppKind.Teams &&
+                  AppAudioRouting.ClassifyProcess("TeamViewer.exe") == AppAudioRouting.AppKind.Other,
+                "v23Teams新旧进程名匹配不误判");
+            Check(AppAudioRouting.TeamsOutputTarget(VoiceMode.Translate) == AppAudioRouting.EndpointTarget.Aux &&
+                  AppAudioRouting.TeamsOutputTarget(VoiceMode.Normal) == AppAudioRouting.EndpointTarget.Aux &&
+                  AppAudioRouting.TeamsOutputTarget(VoiceMode.Share) == AppAudioRouting.EndpointTarget.Aux &&
+                  AppAudioRouting.OutputTarget(AppAudioRouting.AppGroup.Teams, VoiceMode.Share) ==
+                      AppAudioRouting.EndpointTarget.Aux,
+                "v23Teams输出三模式恒AUX");
+            AppAudioRouting.AppGroup grpTeamsNew, grpTeamsOld;
+            Check(AppAudioRouting.GroupOfProcess("ms-teams.exe", out grpTeamsNew) &&
+                  grpTeamsNew == AppAudioRouting.AppGroup.Teams &&
+                  AppAudioRouting.GroupOfProcess("Teams.exe", out grpTeamsOld) &&
+                  grpTeamsOld == AppAudioRouting.AppGroup.Teams &&
+                  AppAudioRouting.GroupLabel(AppAudioRouting.AppGroup.Teams) == "Microsoft Teams",
+                "v23Teams分组与标签");
+            // 同名端点靠设备描述区分：两个「扬声器 VAIO」一个 Input 一个 AUX，捕获端 B1/B2 同理
+            var dupRender = new List<CoreAudio.Endpoint>
+            {
+                new CoreAudio.Endpoint { Id = "{0.0.0.00000000}.{vin-id}",
+                    FriendlyName = "扬声器 (VB-Audio Voicemeeter VAIO)", DeviceDesc = "Voicemeeter VAIO" },
+                new CoreAudio.Endpoint { Id = "{0.0.0.00000000}.{aux-id}",
+                    FriendlyName = "扬声器 (VB-Audio Voicemeeter VAIO)", DeviceDesc = "Voicemeeter AUX VAIO" },
+            };
+            var dupCapture = new List<CoreAudio.Endpoint>
+            {
+                new CoreAudio.Endpoint { Id = "{0.0.1.00000000}.{b2-id}",
+                    FriendlyName = "Voicemeeter Out B2 (VB-Audio Voicemeeter VAIO)", DeviceDesc = "Voicemeeter AUX VAIO" },
+                new CoreAudio.Endpoint { Id = "{0.0.1.00000000}.{b1-id}",
+                    FriendlyName = "Voicemeeter Out B1 (VB-Audio Voicemeeter VAIO)", DeviceDesc = "Voicemeeter VAIO" },
+            };
+            CoreAudio.Endpoint rAux, rVin, rB1;
+            Check(AppAudioRouting.ResolveFromLists(dupRender, dupCapture, out rAux, out rVin, out rB1) &&
+                  rAux.Id.Contains("aux-id") && rVin.Id.Contains("vin-id") && rB1.Id.Contains("b1-id"),
+                "v23同名端点按描述精确区分Input/AUX/B1");
             Check(AppAudioRouting.EndpointMatchesTarget("Voicemeeter Out B1 (VB-Audio Voicemeeter VAIO)",
                     AppAudioRouting.EndpointTarget.OutB1) &&
                   !AppAudioRouting.EndpointMatchesTarget("Voicemeeter Out B2 (VB-Audio Voicemeeter VAIO)",
@@ -6550,8 +6638,9 @@ namespace VoiceModeSwitcher
                     { AppAudioRouting.AppGroup.WhatsAppDesktop, new List<int> { 401 } },
                     { AppAudioRouting.AppGroup.Chrome, new List<int> { 402 } },
                     { AppAudioRouting.AppGroup.Edge, new List<int> { 403 } },
+                    { AppAudioRouting.AppGroup.Teams, new List<int> { 404 } },
                 };
-                var allSessions = new HashSet<int> { 401, 402, 403 };
+                var allSessions = new HashSet<int> { 401, 402, 403, 404 };
                 monAll.Tick(VoiceMode.Translate, allPids, allSessions, record);
                 monAll.Tick(VoiceMode.Normal, allPids, allSessions, record);
                 monAll.Tick(VoiceMode.Share, allPids, allSessions, record);
@@ -6560,9 +6649,11 @@ namespace VoiceModeSwitcher
                       targets.Contains("Chrome 网页版=VoicemeeterInput") &&
                       targets.Contains("Edge 网页版=Aux") &&
                       targets.Contains("桌面 WhatsApp=Aux") &&
-                      !targets.Contains("桌面 WhatsApp=VoicemeeterInput"),
-                    "监测整套:浏览器随模式Aux/Input来回WhatsApp恒Aux");
-                Check(targets.Count == 12, "监测整套:每切模式三组各重新指派一次");
+                      !targets.Contains("桌面 WhatsApp=VoicemeeterInput") &&
+                      targets.Contains("Microsoft Teams=Aux") &&
+                      !targets.Contains("Microsoft Teams=VoicemeeterInput"),
+                    "监测整套:浏览器随模式Aux/Input来回WhatsApp/Teams恒Aux");
+                Check(targets.Count == 16, "监测整套:每切模式四组各重新指派一次");
             }
 
 
@@ -6754,8 +6845,10 @@ namespace VoiceModeSwitcher
 
             // ---- v2.0 预检 / 官方安装 / 重启续跑 / 设备实测 ----
             {
-                var preFull = ComponentSetup.BuildPreflight(true, true, true, true, true, true, 2, 3, true);
-                Check(!preFull.MissingInstallable && preFull.Lines().Count == 9, "v20预检齐全不缺组件");
+                var preFull = ComponentSetup.BuildPreflight(true, true, true, true, true, true, 2, 3, true, true);
+                Check(!preFull.MissingInstallable && preFull.Teams && preFull.Lines().Count == 10 &&
+                      string.Join("\n", preFull.Lines().ToArray()).Contains("Microsoft Teams"),
+                    "v23预检齐全含Teams不缺组件");
                 var preMissing = ComponentSetup.BuildPreflight(false, false, false, false, false, false, 0, 1, false);
                 Check(preMissing.MissingInstallable &&
                       string.Join("\n", preMissing.Lines().ToArray()).Contains("缺 Voicemeeter Banana") &&
