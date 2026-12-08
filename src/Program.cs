@@ -1,4 +1,4 @@
-// 一键声音模式 v2.4（虚拟线成对选择防配错 + Teams 自动指派 + 窗口分辨率适配 + A1 输出失效自动修复 + 多设备透明评分、耳麦配对、拿不准先确认） — Voicemeeter Banana 三模式切换（翻译 / 正常 / 共享）
+// 一键声音模式 v2.5（实战经验完善：信号链一键自检诊断 + 配置后自动验收不假报 + SpeechTranslate 本地优先） — Voicemeeter Banana 三模式切换（翻译 / 正常 / 共享）
 // C# WinForms, .NET Framework, 零第三方依赖。Remote API / CoreAudio 全部手写互操作。
 using System;
 using System.Collections.Generic;
@@ -166,6 +166,13 @@ namespace VoiceModeSwitcher
             }
             catch (Exception ex) { Log.Write("读取配置失败: " + ex.Message); }
             if (string.IsNullOrEmpty(c.TranslatorExe)) c.TranslatorExe = "SpeechTranslate.exe";
+            // v2.5 双模式迁移：旧共享模式 = 正常模式 + 网页声音给对方开关开
+            if (c.Mode == VoiceMode.Share)
+            {
+                c.Mode = VoiceMode.Normal;
+                c.WebOnByMode[1] = true;
+                Log.Write("旧配置共享模式已迁移为正常模式+网页声音给对方开");
+            }
             return c;
         }
     }
@@ -378,12 +385,22 @@ namespace VoiceModeSwitcher
         }
         public static ScoredDevice ScoreMic(DeviceInfo d, string systemDefaultName,
             string savedName, string savedHardwareId, List<string> activeNames)
+        { return ScoreMic(d, systemDefaultName, savedName, savedHardwareId, activeNames, PcKind.Unknown); }
+        public static ScoredDevice ScoreMic(DeviceInfo d, string systemDefaultName,
+            string savedName, string savedHardwareId, List<string> activeNames, PcKind pcKind)
         {
             var r = new ScoredDevice { Device = d };
             string n = d.Name.ToLowerInvariant();
             if (IsSavedDevice(d, savedName, savedHardwareId)) { r.Score += 1000; r.Reasons.Add("以前确认过这台"); }
             if (SameDeviceName(d.Name, systemDefaultName)) { r.Score += 100; r.Reasons.Add("系统默认麦克风"); }
-            if (n.Contains("麦克风阵列") || n.Contains("microphone array")) { r.Score += 70; r.Reasons.Add("麦克风阵列"); }
+            if (n.Contains("麦克风阵列") || n.Contains("microphone array"))
+            {
+                r.Score += 70; r.Reasons.Add("麦克风阵列");
+                if (pcKind == PcKind.Laptop) { r.Score += 60; r.Reasons.Add("笔记本自带阵列优先"); }
+                if (pcKind == PcKind.Desktop) { r.Score -= 40; r.Reasons.Add("台式机优先外接麦，阵列降优先级"); }
+            }
+            if (pcKind == PcKind.Desktop && n.Contains("usb")) { r.Score += 40; r.Reasons.Add("台式机外接/USB麦优先"); }
+            if (pcKind == PcKind.Desktop && IsHeadphone(d.Name)) { r.Score += 25; r.Reasons.Add("台式机耳麦优先"); }
             if (IsHeadphone(d.Name)) { r.Score += 45; r.Reasons.Add("耳麦麦克风"); }
             if (n.Contains("麦克风") || n.Contains("microphone") || n.Contains("mic")) { r.Score += 25; r.Reasons.Add("名称是麦克风"); }
             if (n.Contains("usb")) { r.Score += 10; r.Reasons.Add("USB 设备"); }
@@ -466,13 +483,16 @@ namespace VoiceModeSwitcher
         }
         private static List<ScoredDevice> ScoreAll(List<DeviceInfo> candidates, bool mic,
             string systemDefaultName, string savedName, string savedHardwareId, List<string> activeNames)
+        { return ScoreAll(candidates, mic, systemDefaultName, savedName, savedHardwareId, activeNames, PcKind.Unknown); }
+        private static List<ScoredDevice> ScoreAll(List<DeviceInfo> candidates, bool mic,
+            string systemDefaultName, string savedName, string savedHardwareId, List<string> activeNames, PcKind pcKind)
         {
             var list = new List<ScoredDevice>();
             if (candidates != null)
                 foreach (DeviceInfo d in candidates)
                 {
                     if (IsVirtual(d.Name)) continue;
-                    list.Add(mic ? ScoreMic(d, systemDefaultName, savedName, savedHardwareId, activeNames)
+                    list.Add(mic ? ScoreMic(d, systemDefaultName, savedName, savedHardwareId, activeNames, pcKind)
                                  : ScoreSpeaker(d, systemDefaultName, savedName, savedHardwareId, activeNames));
                 }
             list.Sort((a, b) => b.Score != a.Score ? b.Score.CompareTo(a.Score)
@@ -486,8 +506,18 @@ namespace VoiceModeSwitcher
             string savedSpeakerName, string savedSpeakerHardwareId,
             List<string> activeMicNames, List<string> activeSpeakerNames)
         {
+            return SelectPair(micCandidates, speakerCandidates, defaultMicName, defaultSpeakerName,
+                savedMicName, savedMicHardwareId, savedSpeakerName, savedSpeakerHardwareId,
+                activeMicNames, activeSpeakerNames, PcKind.Unknown);
+        }
+        public static PairSelection SelectPair(List<DeviceInfo> micCandidates, List<DeviceInfo> speakerCandidates,
+            string defaultMicName, string defaultSpeakerName,
+            string savedMicName, string savedMicHardwareId,
+            string savedSpeakerName, string savedSpeakerHardwareId,
+            List<string> activeMicNames, List<string> activeSpeakerNames, PcKind pcKind)
+        {
             var result = new PairSelection();
-            result.MicCandidates = ScoreAll(micCandidates, true, defaultMicName, savedMicName, savedMicHardwareId, activeMicNames);
+            result.MicCandidates = ScoreAll(micCandidates, true, defaultMicName, savedMicName, savedMicHardwareId, activeMicNames, pcKind);
             result.SpeakerCandidates = ScoreAll(speakerCandidates, false, defaultSpeakerName, savedSpeakerName, savedSpeakerHardwareId, activeSpeakerNames);
             if (result.MicCandidates.Count == 0 || result.SpeakerCandidates.Count == 0) return result;
 
@@ -834,7 +864,7 @@ namespace VoiceModeSwitcher
     {
         public static string ModeName(VoiceMode m)
         {
-            return m == VoiceMode.Translate ? "翻译模式" : m == VoiceMode.Normal ? "正常模式" : "共享模式";
+            return m == VoiceMode.Translate ? "翻译模式" : "正常模式"; // Share 为旧配置兼容，界面只剩双模式
         }
         // 生成要写入 Voicemeeter 的全部浮点参数。Strip: 0麦 1变声 2英语 3网页 4对方; Bus: 0=A1 1=A2 2=A3 3=B1 4=B2
         public static Dictionary<string, float> BuildParameters(VoiceMode mode, Controls c)
@@ -890,15 +920,13 @@ namespace VoiceModeSwitcher
         {
             if (mode == VoiceMode.Translate)
                 return "对方只听合成英语" + (c.WebOn ? "，网页声也正在发给对方" : "") + "；你听中文译文";
-            if (mode == VoiceMode.Normal)
-                return "对方听你原声，你听对方原声" + (c.WebOn ? "，网页声也正在发给对方" : "，网页声只给你自己");
-            return "对方听你原声" + (c.WebOn ? "和网页声音" : "（网页声已关）") + "，你听网页和对方";
+            return "对方听你原声，你听对方原声" + (c.WebOn ? "，网页声也正在发给对方（共享）" : "，网页声只给你自己");
         }
     }
 
     // 按软件自动指派音频设备（用户定版用法）：
     // 翻译时用桌面 WhatsApp + 网页 WhatsApp(Chrome)，共享不用翻译、可能用 WhatsApp 或别的软件，两者独立。
-    // 桌面 WhatsApp / Microsoft Teams：输出恒指 AUX（对方声音进 Strip4），输入恒指 Out B1，三个模式都一样。
+    // 桌面 WhatsApp / Microsoft Teams：输出恒指 AUX（对方声音进 Strip4），输入恒指 Out B1，两个模式都一样。
     // Teams 内部设备名与 Windows 不一致（Out 7/Out 6、两个同名扬声器），靠按应用指派端点 ID 精确区分，不靠显示名。
     // Chrome/Edge：翻译模式输出指 AUX（网页版 WhatsApp 对方声音进 Strip4→B2→翻译软件）；
     //             正常/共享输出指 Voicemeeter Input（网页声音走 Strip3，共享时 B1 发给对方）；输入恒指 Out B1。
@@ -1877,6 +1905,7 @@ namespace VoiceModeSwitcher
     {
         public const int ERender = 0, ECapture = 1;
         private const int DEVICE_STATE_ACTIVE = 0x1;
+        private const int DEVICE_STATE_ALL = 0xF;
 
         [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
         private class MMDeviceEnumerator { }
@@ -1937,7 +1966,7 @@ namespace VoiceModeSwitcher
             int GetPropertyValue(string deviceId, int isFxStore, ref PROPERTYKEY key, out PROPVARIANT value);
             int SetPropertyValue(string deviceId, int isFxStore, ref PROPERTYKEY key, ref PROPVARIANT value);
             int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string deviceId, int role);
-            int SetEndpointVisibility(string deviceId, int isVisible);
+            int SetEndpointVisibility([MarshalAs(UnmanagedType.LPWStr)] string deviceId, int isVisible);
         }
         [ComImport, Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         private interface IAudioSessionManager2
@@ -2007,6 +2036,7 @@ namespace VoiceModeSwitcher
             public string DeviceDesc = "";
             public string InterfaceName = "";
             public int Flow;
+            public int State = 1; // DEVICE_STATE: 1启用 2禁用 4未呈现 8未插
             public string MatchText
             { get { return FriendlyName + " " + DeviceDesc + " " + InterfaceName; } }
         }
@@ -2037,6 +2067,10 @@ namespace VoiceModeSwitcher
             return EndpointProperty(device, "a45c254e-df1c-4efd-8020-67d146a850e0", 14);
         }
         public static List<Endpoint> ListEndpoints(int flow)
+        { return ListEndpoints(flow, DEVICE_STATE_ACTIVE); }
+        public static List<Endpoint> ListEndpointsAll(int flow)
+        { return ListEndpoints(flow, DEVICE_STATE_ALL); }
+        private static List<Endpoint> ListEndpoints(int flow, int stateMask)
         {
             var list = new List<Endpoint>();
             IMMDeviceEnumerator enumerator = null;
@@ -2044,16 +2078,17 @@ namespace VoiceModeSwitcher
             try
             {
                 enumerator = Enumerator();
-                if (enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, out col) != 0) return list;
+                if (enumerator.EnumAudioEndpoints(flow, stateMask, out col) != 0) return list;
                 uint count; col.GetCount(out count);
                 for (uint i = 0; i < count; i++)
                 {
                     IMMDevice dev = null;
                     try
                     {
-                        string id;
+                        string id; int state = 1;
                         if (col.Item(i, out dev) != 0) continue;
                         dev.GetId(out id);
+                        try { dev.GetState(out state); } catch { }
                         list.Add(new Endpoint
                         {
                             Id = id ?? "",
@@ -2061,7 +2096,7 @@ namespace VoiceModeSwitcher
                             // PKEY_Device_DeviceDesc / PKEY_DeviceInterface_FriendlyName
                             DeviceDesc = EndpointProperty(dev, "a45c254e-df1c-4efd-8020-67d146a850e0", 2),
                             InterfaceName = EndpointProperty(dev, "026e516e-b814-414b-83cd-856d6fef4822", 2),
-                            Flow = flow
+                            Flow = flow, State = state
                         });
                     }
                     finally { if (dev != null) Marshal.ReleaseComObject(dev); }
@@ -2237,6 +2272,29 @@ namespace VoiceModeSwitcher
                 return ok;
             }
             catch (Exception ex) { Log.Write("设置默认设备失败: " + ex.Message); return false; }
+        }
+
+        // 启用/禁用端点（Windows 更多声音设置里右键禁用同款接口）。
+        // 调用方必须先备份原状态；失败返回 false 并给出人话原因，绝不假报。
+        public static bool SetEndpointVisibility(string deviceId, bool visible, out string reason)
+        {
+            reason = "";
+            if (string.IsNullOrEmpty(deviceId)) { reason = "端点没找到"; return false; }
+            try
+            {
+                var policy = (IPolicyConfig)new PolicyConfigClient();
+                int hr = policy.SetEndpointVisibility(deviceId, visible ? 1 : 0);
+                Log.Write("端点" + (visible ? "启用" : "禁用") + " id=" + deviceId +
+                          " hr=0x" + hr.ToString("X8"));
+                if (hr != 0) { reason = "系统没让改（可能需要管理员权限）"; return false; }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                reason = "系统没让改";
+                Log.Write("SetEndpointVisibility 失败: " + ex.Message);
+                return false;
+            }
         }
 
         // 正在使用音频的进程（exe 名去重），排除本软件与 Voicemeeter
@@ -2966,6 +3024,31 @@ namespace VoiceModeSwitcher
             int y = Math.Max(work.Top, Math.Min(loc.Y, work.Bottom - size.Height));
             return new Point(x, y);
         }
+        // 等比例缩放系数：小屏按工作区等比缩小字号/按钮/间距，大屏保持设计尺寸（不放大）
+        public static float ScaleFor(Rectangle work, Size design)
+        {
+            float sx = (work.Width * 0.94f) / Math.Max(1, design.Width);
+            float sy = (work.Height * 0.94f) / Math.Max(1, design.Height);
+            float scale = Math.Min(1f, Math.Min(sx, sy));
+            return Math.Max(0.6f, scale);
+        }
+        // 控件建完后调用：整窗等比例缩放并居中，缩放后不裁切不变形
+        public static void ApplyScale(Form f, Size design)
+        {
+            Rectangle work;
+            try { work = Screen.FromControl(f).WorkingArea; }
+            catch { work = Screen.PrimaryScreen.WorkingArea; }
+            float scale = ScaleFor(work, design);
+            if (scale < 0.99f)
+            {
+                f.Scale(new SizeF(scale, scale));
+                f.ClientSize = new Size((int)(design.Width * scale), (int)(design.Height * scale));
+                f.AutoScrollMinSize = new Size((int)(design.Width * scale), (int)(design.Height * scale));
+                f.Location = CenterLocation(f.Size, work);
+                Log.Write("窗口等比例缩放 scale=" + scale.ToString("0.00") +
+                          " work=" + work.Width + "x" + work.Height);
+            }
+        }
         public static Point CenterLocation(Size size, Rectangle work)
         {
             return new Point(work.Left + Math.Max(0, (work.Width - size.Width) / 2),
@@ -2996,6 +3079,21 @@ namespace VoiceModeSwitcher
                 ? FitLocation(new Point(savedX, savedY), f.Size, work)
                 : CenterLocation(f.Size, work);
         }
+    }
+
+    // 软件图标：嵌入 exe 的 Logo（深蓝底+绿色声波+切换箭头），窗口/任务栏/托盘共用
+    public static class AppIcon
+    {
+        private static Icon cached;
+        public static Icon Get()
+        {
+            if (cached != null) return cached;
+            try { cached = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+            catch { cached = null; }
+            if (cached == null) cached = SystemIcons.Application;
+            return cached;
+        }
+        public static void Apply(Form f) { try { f.Icon = Get(); } catch { } }
     }
 
     // 全窗口统一深色风格（与预览图一致）：深蓝灰底、白字、绿色高亮、圆角大按钮
@@ -3219,7 +3317,7 @@ namespace VoiceModeSwitcher
         private static readonly Color Muted = Color.FromArgb(159, 179, 200);
         private readonly IVoicemeeterClient vm;
         private readonly AppConfig cfg;
-        private readonly ModeCard[] modeCards = new ModeCard[3];
+        private readonly ModeCard[] modeCards = new ModeCard[2];
         private ToggleSwitch myToggle, webToggle, otherToggle;
         private GainSlider mySlider, webSlider, otherSlider;
         private Label statusLabel, webWarnLabel, deviceLabel, connLabel, myHintLabel;
@@ -3264,13 +3362,13 @@ namespace VoiceModeSwitcher
             connLabel = new Label { Location = new Point(400, 26), Size = new Size(212, 30), TextAlign = ContentAlignment.MiddleRight, Font = new Font("Microsoft YaHei UI", 11.5f) };
             Controls.Add(connLabel);
 
-            string[] icons = { "译", "麦", "屏" };
-            string[] names = { "翻译模式", "正常模式", "共享模式" };
-            string[] hints = { "对方只听英语\n不听中文", "对方听你的原声\n像普通通话", "对方听原声\n加网页声音" };
-            for (int i = 0; i < 3; i++)
+            string[] icons = { "译", "麦" };
+            string[] names = { "翻译模式", "正常模式" };
+            string[] hints = { "对方只听英语\n不听中文", "对方听你的原声\n共享网页声开下面开关" };
+            for (int i = 0; i < 2; i++)
             {
                 int idx = i;
-                var card = new ModeCard { Icon = icons[i], Title = names[i], Hint = hints[i], Location = new Point(28 + i * 200, 104) };
+                var card = new ModeCard { Icon = icons[i], Title = names[i], Hint = hints[i], Location = new Point(28 + i * 300, 104), Size = new Size(284, 150) };
                 card.Click += (s, e) => SwitchMode((VoiceMode)idx);
                 modeCards[i] = card;
                 Controls.Add(card);
@@ -3279,7 +3377,7 @@ namespace VoiceModeSwitcher
             int y = 272;
             Label dummyHint;
             AddControlCard("我的声音", "翻译模式下是合成的英语", ref y, out myToggle, out mySlider, out myHintLabel);
-            AddControlCard("网页声音给对方", "关掉后对方听不到网页，你自己照样听", ref y, out webToggle, out webSlider, out dummyHint);
+            AddControlCard("网页声音给对方（共享）", "打开=共享网页声音给对方；关掉对方听不到网页", ref y, out webToggle, out webSlider, out dummyHint);
             // 黄色提示预留独立一行（开/关都占位，布局不跳动），完整显示在两张卡片之间，不与卡片重叠
             webWarnLabel = new Label { Text = "", Location = new Point(48, y - 10), Size = new Size(544, 24), ForeColor = Color.FromArgb(255, 190, 90), Font = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold), BackColor = Bg };
             Controls.Add(webWarnLabel);
@@ -3292,7 +3390,7 @@ namespace VoiceModeSwitcher
             autoStartCheck = new CheckBox { Text = "开机自动启动", Location = new Point(272, y + 2), AutoSize = true, ForeColor = Color.White, Font = new Font("Microsoft YaHei UI", 12f) };
             autoStartCheck.CheckedChanged += (s, e) => { if (!updating) SetAutoStart(autoStartCheck.Checked); };
             Controls.Add(autoStartCheck);
-            Controls.Add(new Label { Text = "快捷键 Ctrl+Alt+1/2/3", Location = new Point(420, y + 4), Size = new Size(192, 26), TextAlign = ContentAlignment.MiddleRight, ForeColor = Muted });
+            Controls.Add(new Label { Text = "快捷键 Ctrl+Alt+1/2", Location = new Point(420, y + 4), Size = new Size(192, 26), TextAlign = ContentAlignment.MiddleRight, ForeColor = Muted });
             y += 40;
 
             AddDarkButton("设备设置", 28, y, false, (s, e) => OpenWizard());
@@ -3361,6 +3459,8 @@ namespace VoiceModeSwitcher
             };
             ResizeEnd += (s, e) => RememberMainBounds();
             Move += (s, e) => { if (WindowState == FormWindowState.Normal && Visible) RememberMainBounds(false); };
+            AppIcon.Apply(this);
+            WindowFit.ApplyScale(this, new Size(640, 872));
         }
 
         private void RememberMainBounds() { RememberMainBounds(true); }
@@ -3413,7 +3513,7 @@ namespace VoiceModeSwitcher
         }
         private void RegisterHotkeys()
         {
-            for (int i = 0; i < 3; i++)
+            for (int i = 0; i < 2; i++)
             {
                 int id = 100 + i;
                 if (RegisterHotKey(Handle, id, 0x0002 | 0x0001, (uint)(0x31 + i))) hotkeyIds.Add(id);
@@ -3425,12 +3525,13 @@ namespace VoiceModeSwitcher
             if (m.Msg == 0x0312)
             {
                 int id = m.WParam.ToInt32();
-                if (id >= 100 && id <= 102) SwitchMode((VoiceMode)(id - 100));
+                if (id >= 100 && id <= 101) SwitchMode((VoiceMode)(id - 100));
             }
             base.WndProc(ref m);
         }
         public void SwitchMode(VoiceMode mode)
         {
+            if (mode == VoiceMode.Share) { mode = VoiceMode.Normal; cfg.WebOnByMode[1] = true; }
             cfg.Mode = mode;
             RefreshUi();
             SaveAndApply(true, true); // 切模式时先查 A1，失效自动修复再应用模式
@@ -3469,7 +3570,7 @@ namespace VoiceModeSwitcher
         private void RefreshUi()
         {
             updating = true;
-            for (int i = 0; i < 3; i++) { modeCards[i].Selected = (int)cfg.Mode == i; modeCards[i].Invalidate(); }
+            for (int i = 0; i < 2; i++) { modeCards[i].Selected = (int)cfg.Mode == i; modeCards[i].Invalidate(); }
             myToggle.SetCheckedSilent(cfg.MyOn);
             webToggle.SetCheckedSilent(cfg.WebOnByMode[(int)cfg.Mode]);
             otherToggle.SetCheckedSilent(cfg.OtherOn);
@@ -3481,7 +3582,7 @@ namespace VoiceModeSwitcher
                 autoStartCheck.Checked = AutoStartManager.IsEnabled(new RegistryRunStore(), AutoStartManager.CurrentExePath());
             webWarnLabel.Text = cfg.WebOnByMode[(int)cfg.Mode] ? "⚠ 网页声正在发给对方" : "";
             if (myHintLabel != null)
-                myHintLabel.Text = cfg.Mode == VoiceMode.Translate ? "翻译模式下是合成的英语" : "正常/共享模式下是你的麦克风原声";
+                myHintLabel.Text = cfg.Mode == VoiceMode.Translate ? "翻译模式下是合成的英语" : "正常模式下是你的麦克风原声";
             connLabel.Text = vm.Available ? "● Voicemeeter 已连接" : "● Voicemeeter 未连接";
             connLabel.ForeColor = vm.Available ? Color.FromArgb(80, 220, 150) : Color.FromArgb(255, 120, 120);
             deviceLabel.Text = "麦克风：" + (string.IsNullOrEmpty(cfg.MicName) ? "未设置" : cfg.MicName) +
@@ -3584,19 +3685,7 @@ namespace VoiceModeSwitcher
             trayIcon = new NotifyIcon();
             try
             {
-                using (var bmp = new Bitmap(32, 32))
-                {
-                    using (Graphics g = Graphics.FromImage(bmp))
-                    {
-                        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                        g.Clear(Color.Transparent);
-                        using (var brush = new SolidBrush(Color.FromArgb(47, 208, 140)))
-                            g.FillEllipse(brush, 2, 2, 28, 28);
-                        using (var font = new Font("Microsoft YaHei UI", 15f, FontStyle.Bold))
-                            g.DrawString("声", font, Brushes.White, 5, 4);
-                    }
-                    trayIcon.Icon = Icon.FromHandle(bmp.GetHicon());
-                }
+                trayIcon.Icon = AppIcon.Get();
             }
             catch { trayIcon.Icon = SystemIcons.Application; }
             trayIcon.Text = "一键声音模式（常驻自动指派中）";
@@ -3605,7 +3694,7 @@ namespace VoiceModeSwitcher
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("翻译模式", null, (s, e) => SwitchMode(VoiceMode.Translate));
             menu.Items.Add("正常模式", null, (s, e) => SwitchMode(VoiceMode.Normal));
-            menu.Items.Add("共享模式", null, (s, e) => SwitchMode(VoiceMode.Share));
+            menu.Items.Add("正常模式+共享网页声", null, (s, e) => SwitchMode(VoiceMode.Share));
             menu.Items.Add(new ToolStripSeparator());
             trayAutoStartItem = new ToolStripMenuItem("开机自动启动");
             trayAutoStartItem.CheckOnClick = true;
@@ -3726,6 +3815,7 @@ namespace VoiceModeSwitcher
             Text = "使用清单（只设一次）";
             ClientSize = new Size(660, 640);
             UiTheme.StyleForm(this);
+            AppIcon.Apply(this);
             WindowFit.Apply(this, new Size(660, 640), new Size(420, 440), 0, 0, 0, 0);
 
             var layout = UiTheme.MakeColumnLayout();
@@ -3745,10 +3835,10 @@ namespace VoiceModeSwitcher
                 "   Messenger 输入设备 = Line 1 (Virtual Audio Cable)\r\n" +
                 "   Messenger 输出设备 = Voicemeeter Out B2\r\n\r\n" +
                 "3. WhatsApp、Teams 与浏览器声音由本软件自动指派，不用你设：\r\n" +
-                "   桌面 WhatsApp / Microsoft Teams：输出永远指 Voicemeeter AUX Input，输入指 Out B1，三个模式都一样。\r\n" +
+                "   桌面 WhatsApp / Microsoft Teams：输出永远指 Voicemeeter AUX Input，输入指 Out B1，两个模式都一样。\r\n" +
                 "   Teams 里面设备名对不上不用管，本软件按端点自动指派，不用在 Teams 里选。\r\n" +
                 "   Chrome/Edge：翻译模式输出指 AUX（网页版 WhatsApp 对方声音进翻译软件）；\r\n" +
-                "   正常/共享模式输出指 Voicemeeter Input（网页声音走网页路，共享时发给对方）；输入指 Out B1。\r\n" +
+                "   正常模式输出指 Voicemeeter Input（网页声音走网页路，开「网页声音给对方」开关即共享）；输入指 Out B1。\r\n" +
                 "   切模式时整套自动跟着切（Voicemeeter 路由、指派、翻译软件静音/解除一起切）。\r\n" +
                 "   本软件常驻托盘监测：WhatsApp/Chrome/Edge/Teams 没打开也没关系，打开或开始通话后自动配置，\r\n" +
                 "   失败会自动重试，你不用去音量合成器手动改。勾上「开机自动启动」后开机自动常驻。\r\n\r\n" +
@@ -3758,8 +3848,8 @@ namespace VoiceModeSwitcher
                 "   自动指派失败时软件会自动重试并在状态条写明原因，一般不用你动手。\r\n\r\n" +
                 "5. Windows 默认设备：输出 Voicemeeter Input，输入 Voicemeeter Out B1。\r\n" +
                 "   在「设备设置」里点一键配置会自动设好，也可以手动改。\r\n\r\n" +
-                "6. 切换模式用主界面三个按钮，或快捷键 Ctrl+Alt+1/2/3。\r\n" +
-                "   共享时临时关麦、关网页声，用下面三组开关，不用切模式。"
+                "6. 切换模式用主界面两个按钮，或快捷键 Ctrl+Alt+1/2。共享网页声音不用切模式，正常模式打开「网页声音给对方」开关即可。\r\n" +
+                "   临时关麦、关网页声，用下面三组开关，不用切模式。"
             };
             UiTheme.AddRow(layout, text, 380);
             levelLabel = UiTheme.MakeLabel("对方声音检测：让对方说话，或在会议软件里点测试扬声器，这里会显示有没有收到信号。", 11.5f, false, UiTheme.Muted);
@@ -3812,6 +3902,7 @@ namespace VoiceModeSwitcher
             Text = "设备设置（只设一次）";
             ClientSize = new Size(700, 820);
             UiTheme.StyleForm(this);
+            AppIcon.Apply(this);
             WindowFit.Apply(this, new Size(700, 820), new Size(440, 480), cfg.WizardWinX, cfg.WizardWinY, cfg.WizardWinW, cfg.WizardWinH);
             ResizeEnd += (s, e) => RememberWizardBounds();
             Move += (s, e) => { if (WindowState == FormWindowState.Normal && Visible) RememberWizardBounds(false); };
@@ -3836,9 +3927,14 @@ namespace VoiceModeSwitcher
             var learnBtn = UiTheme.MakeButton("学习翻译软件配置位置", false, false, 12f);
             learnBtn.Click += (s, e) => LearnTranslatorConfig();
             UiTheme.AddRow(layout, UiTheme.MakeButtonRow(autoTranslatorBtn, learnBtn), 52);
+            var selfCheckBtn = UiTheme.MakeButton("一键自检诊断", false, false, 12f);
+            selfCheckBtn.Click += (s, e) => SelfCheckDiagnostic();
             var diagBtn = UiTheme.MakeButton("一键导出诊断包", false, false, 12f);
             diagBtn.Click += (s, e) => ExportDiagnosticPackage();
-            UiTheme.AddRow(layout, diagBtn, 44);
+            UiTheme.AddRow(layout, UiTheme.MakeButtonRow(selfCheckBtn, diagBtn), 44);
+            var restoreEpBtn = UiTheme.MakeButton("恢复被禁用的声音设备", false, false, 12f);
+            restoreEpBtn.Click += (s, e) => RestoreDisabledEndpoints();
+            UiTheme.AddRow(layout, restoreEpBtn, 44);
 
             UiTheme.AddRow(layout, UiTheme.MakeLabel("手动选择（改完点「应用手动选择」生效）", 13.5f, true, Color.White), 36);
             UiTheme.AddRow(layout, UiTheme.MakeLabel("麦克风", 11.5f, false, UiTheme.Muted), 28);
@@ -3878,6 +3974,7 @@ namespace VoiceModeSwitcher
             var closeBtn = UiTheme.MakeButton("完成", true, false, 13f);
             closeBtn.Click += (s, e) => Close();
             UiTheme.AddRow(layout, closeBtn, 56);
+            WindowFit.ApplyScale(this, new Size(700, 820));
 
             Load += (s, e) =>
             {
@@ -4308,7 +4405,8 @@ namespace VoiceModeSwitcher
             return DeviceMatcher.SelectPair(micCandidates, speakerCandidates,
                 DefaultName(CoreAudio.ECapture), DefaultName(CoreAudio.ERender),
                 cfg.MicName, cfg.MicHardwareId, cfg.SpeakerName, cfg.SpeakerHardwareId,
-                ActiveEndpointNames(CoreAudio.ECapture), ActiveEndpointNames(CoreAudio.ERender));
+                ActiveEndpointNames(CoreAudio.ECapture), ActiveEndpointNames(CoreAudio.ERender),
+                PcTypeDetector.Detect().Kind);
         }
         private void HighlightDeviceCombos(bool highlight)
         {
@@ -4317,6 +4415,260 @@ namespace VoiceModeSwitcher
             speakerCombo.BackColor = bg;
             micCombo.ForeColor = Color.White;
             speakerCombo.ForeColor = Color.White;
+        }
+
+        // ---- v2.5 禁用不用声音设备：先备份原状态，绝不碰在用/虚拟线端点 ----
+        private static string EndpointBackupPath
+        { get { return Path.Combine(AppConfig.ConfigDir, "endpoint-backup.ini"); } }
+        private List<string> DisableUnusedEndpoints(DeviceInfo mic, DeviceInfo speaker)
+        {
+            var lines = new List<string>();
+            try
+            {
+                var protectedNames = new List<string>();
+                if (mic != null) protectedNames.Add(mic.Name);
+                if (speaker != null) protectedNames.Add(speaker.Name);
+                if (!string.IsNullOrEmpty(cfg.MicName)) protectedNames.Add(cfg.MicName);
+                if (!string.IsNullOrEmpty(cfg.SpeakerName)) protectedNames.Add(cfg.SpeakerName);
+                var all = new List<CoreAudio.Endpoint>();
+                all.AddRange(CoreAudio.ListEndpointsAll(CoreAudio.ERender));
+                all.AddRange(CoreAudio.ListEndpointsAll(CoreAudio.ECapture));
+                var candidates = EndpointCleanup.Pick(all, protectedNames);
+                if (candidates.Count == 0)
+                {
+                    lines.Add("✔ 声音设备清理：没有明显不用的设备要禁用（不确定的真实设备不动）");
+                    return lines;
+                }
+                // 先备份记录每个端点原状态（与已有备份合并），写成功才动手
+                var backup = new List<EndpointCleanup.Candidate>();
+                if (File.Exists(EndpointBackupPath))
+                    backup = EndpointCleanup.ParseBackup(File.ReadAllText(EndpointBackupPath, Encoding.UTF8));
+                foreach (var c in candidates)
+                {
+                    bool exists = false;
+                    foreach (var b in backup) if (b.Id == c.Id) exists = true;
+                    if (!exists) backup.Add(c);
+                }
+                Directory.CreateDirectory(AppConfig.ConfigDir);
+                File.WriteAllText(EndpointBackupPath,
+                    EndpointCleanup.SerializeBackup(backup), Encoding.UTF8);
+                Log.Write("禁用不用设备前已备份 " + backup.Count + " 个端点原状态到 " + EndpointBackupPath);
+                foreach (var c in candidates)
+                {
+                    string reason;
+                    if (CoreAudio.SetEndpointVisibility(c.Id, false, out reason))
+                        lines.Add("✔ 已禁用不用设备：" + c.Name + "（" + c.Reason +
+                                  "；原状态已备份，点「恢复被禁用的声音设备」可还原）");
+                    else
+                        lines.Add("⚠ 没禁用 " + c.Name + "：" + reason + "，保持原样不动");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Write("禁用不用设备失败: " + ex);
+                lines.Add("⚠ 声音设备清理没完成，保持原样不动：" + ex.Message);
+            }
+            return lines;
+        }
+        private void RestoreDisabledEndpoints()
+        {
+            try
+            {
+                if (!File.Exists(EndpointBackupPath))
+                { SetResult("没有备份记录：本软件还没禁用过任何声音设备。", false); return; }
+                var backup = EndpointCleanup.ParseBackup(
+                    File.ReadAllText(EndpointBackupPath, Encoding.UTF8));
+                if (backup.Count == 0)
+                { SetResult("备份记录是空的，没有要恢复的设备。", false); return; }
+                var lines = new List<string>();
+                var remaining = new List<EndpointCleanup.Candidate>();
+                foreach (var c in backup)
+                {
+                    string reason;
+                    if (CoreAudio.SetEndpointVisibility(c.Id, true, out reason))
+                        lines.Add("✔ 已恢复：" + c.Name);
+                    else
+                    {
+                        lines.Add("⚠ 没恢复 " + c.Name + "：" + reason +
+                                  "，可在 Windows 设置→系统→声音→更多声音设置里手动启用");
+                        remaining.Add(c);
+                    }
+                }
+                if (remaining.Count == 0) File.Delete(EndpointBackupPath);
+                else File.WriteAllText(EndpointBackupPath,
+                    EndpointCleanup.SerializeBackup(remaining), Encoding.UTF8);
+                SetResult(string.Join("\r\n", lines.ToArray()), remaining.Count > 0);
+                RefreshAll();
+            }
+            catch (Exception ex)
+            {
+                SetResult("⚠ 恢复没完成：" + ex.Message +
+                          "，可在 Windows 更多声音设置里手动启用。", true);
+            }
+        }
+
+        // ---- v2.5 一键自检诊断：逐段检测信号链，能自动修的直接修 ----
+        private bool ParamIs(string name, float expected)
+        {
+            float v;
+            return vm.GetFloat(name, out v) && Math.Abs(v - expected) < 0.01f;
+        }
+        private SignalChain.Report RunSelfCheck(bool sampleMic, float micPeak,
+            bool autoFixTranslator, List<string> fixNotes)
+        {
+            // 自动修复 1：路由不对先整套重切当前模式
+            if (vm.Available)
+            {
+                var expected = ModeLogic.BuildParameters(cfg.Mode, cfg.ToControls());
+                bool routeBad = false;
+                foreach (string k in new string[] { "Strip[0].Mute", "Strip[0].B1", "Strip[2].Mute",
+                        "Strip[2].B1", "Strip[4].Mute", "Strip[4].A1", "Strip[4].B2", "Strip[4].B1" })
+                    if (!ParamIs(k, expected[k])) routeBad = true;
+                if (routeBad)
+                {
+                    ModeApplier.Apply(vm, cfg.Mode, cfg.ToControls());
+                    fixNotes.Add("✔ 自检发现路由不对，已自动整套重切" + ModeLogic.ModeName(cfg.Mode));
+                }
+                // 自动修复 2：A1 失效自动改选
+                string a1Cur; bool a1Read = vm.GetString("Bus[0].Device.name", out a1Cur);
+                string a1Reason;
+                A1State st = A1OutputRepairer.Evaluate(a1Read, a1Cur, vm.OutputDevices(),
+                    ActiveEndpointNames(CoreAudio.ERender), out a1Reason);
+                if (st != A1State.Healthy && st != A1State.Unknown)
+                {
+                    A1Result a1 = a1Repairer.Ensure(vm, vm.OutputDevices(),
+                        ActiveEndpointNames(CoreAudio.ERender),
+                        () => DefaultName(CoreAudio.ERender),
+                        cfg.SpeakerName, cfg.SpeakerHardwareId, true, DateTime.UtcNow, 1500);
+                    if (a1.Message.Length > 0) fixNotes.Add(a1.Message);
+                    if ((a1.Action == A1Action.Repaired || a1.Action == A1Action.SwitchedBack) && a1.Candidate != null)
+                    { cfg.SpeakerName = a1.Candidate.Name; cfg.SpeakerHardwareId = a1.Candidate.HardwareId; cfg.Save(); }
+                }
+            }
+            // 自动修复 3：应用指派（没打开/没会话不算失败，打开后自动配）
+            var routing = AppAudioRouting.ApplyForMode(cfg.Mode);
+            var snap = new SignalChain.Snapshot();
+            snap.VmConnected = vm.Available;
+            snap.VmError = vm.LastError;
+            snap.MicName = cfg.MicName;
+            snap.MicSignalSampled = sampleMic;
+            snap.MicPeak = micPeak;
+            snap.CableRenderName = cfg.CableRenderName;
+            snap.CableCaptureName = cfg.CableCaptureName;
+            string strip2; snap.Strip2Name = vm.Available && vm.GetString("Strip[2].Device.name", out strip2) ? strip2 : "";
+            var exp = ModeLogic.BuildParameters(cfg.Mode, cfg.ToControls());
+            snap.EnglishRouteOk = vm.Available && ParamIs("Strip[2].Mute", exp["Strip[2].Mute"]) &&
+                                  ParamIs("Strip[2].B1", exp["Strip[2].B1"]);
+            snap.EnglishDetail = cfg.Mode == VoiceMode.Translate
+                ? (snap.EnglishRouteOk ? "合成英语进 B1，对方能听到英文"
+                                       : "合成英语没进 B1（英语路静音或 B1 没点亮），对方听不到英文")
+                : (snap.EnglishRouteOk ? "当前" + ModeLogic.ModeName(cfg.Mode) + "，英语路已静音，原声进 B1"
+                                       : "英语路状态和当前模式对不上");
+            snap.OtherRouteOk = vm.Available && ParamIs("Strip[4].A1", exp["Strip[4].A1"]) &&
+                                ParamIs("Strip[4].B2", exp["Strip[4].B2"]) &&
+                                ParamIs("Strip[4].B1", 0f);
+            snap.OtherDetail = cfg.Mode == VoiceMode.Translate
+                ? (snap.OtherRouteOk ? "对方声音进 B2 翻译，不回送 B1，无回声"
+                                     : "对方声音没正确进 B2，翻译软件收不到对方英文")
+                : (snap.OtherRouteOk ? "对方声音进耳机，不进 B2，不会叠音"
+                                     : "对方声音路由和当前模式对不上");
+            string a1Now = ""; bool a1OkRead = vm.Available && vm.GetString("Bus[0].Device.name", out a1Now);
+            string a1Why = "";
+            A1State a1State = vm.Available
+                ? A1OutputRepairer.Evaluate(a1OkRead, a1Now, vm.OutputDevices(),
+                      ActiveEndpointNames(CoreAudio.ERender), out a1Why)
+                : A1State.Unknown;
+            snap.A1Ok = a1State == A1State.Healthy;
+            snap.A1Name = a1OkRead ? a1Now : "";
+            snap.A1Detail = a1Why;
+            foreach (string line in routing.Lines)
+            {
+                var app = new SignalChain.AppItem();
+                foreach (AppAudioRouting.AppGroup g in AppAudioRouting.AllGroups)
+                    if (line.Contains(AppAudioRouting.GroupLabel(g))) app.Label = AppAudioRouting.GroupLabel(g);
+                if (app.Label.Length == 0) continue;
+                app.Detail = line.TrimStart('✔', '⚠', '✘', ' ');
+                int sp = app.Detail.IndexOf(' ');
+                if (sp > 0) app.Detail = app.Detail.Substring(sp + 1);
+                app.Status = line.StartsWith("✔") ? SignalChain.ItemStatus.Pass
+                           : line.Contains("没打开") ? SignalChain.ItemStatus.Pending
+                           : SignalChain.ItemStatus.Warn;
+                snap.Apps.Add(app);
+            }
+            // SpeechTranslate 四项 + 识别/翻译/TTS 只读核对；手动自检时能自动改的直接改
+            var desired = new SpeechTranslateConfig.DesiredSettings
+            {
+                MicName = SpeechTranslateConfig.WindowsDisplayNameForMic(cfg.MicName),
+                SpeakerName = SpeechTranslateConfig.WindowsDisplayNameForSpeaker(cfg.SpeakerName),
+                Line1Name = cfg.CableRenderName != "" ? cfg.CableRenderName
+                            : SpeechTranslateConfig.Line1DisplayName(),
+                OutB2Name = SpeechTranslateConfig.OutB2DisplayName()
+            };
+            snap.TranslatorLines = SpeechTranslateConfig.VerifyCurrent(desired, cfg.TranslatorConfigPath);
+            bool translatorBad = false;
+            foreach (string l in snap.TranslatorLines) if (!l.StartsWith("✔")) translatorBad = true;
+            if (translatorBad && autoFixTranslator)
+            {
+                DeviceInfo mic = null, speaker = null;
+                foreach (DeviceInfo d in micCandidates) if (d.Name == cfg.MicName) mic = d;
+                foreach (DeviceInfo d in speakerCandidates) if (d.Name == cfg.SpeakerName) speaker = d;
+                bool ok;
+                fixNotes.Add(ConfigureTranslatorStep(mic, speaker, out ok));
+                snap.TranslatorLines = SpeechTranslateConfig.VerifyCurrent(desired, cfg.TranslatorConfigPath);
+            }
+            snap.TranslatorRunning = TranslatorProcess.FindRunningExeName() != null;
+            try
+            {
+                var protectedNames = new List<string> { cfg.MicName, cfg.SpeakerName };
+                var allEp = new List<CoreAudio.Endpoint>();
+                allEp.AddRange(CoreAudio.ListEndpointsAll(CoreAudio.ERender));
+                allEp.AddRange(CoreAudio.ListEndpointsAll(CoreAudio.ECapture));
+                var left = EndpointCleanup.Pick(allEp, protectedNames);
+                if (left.Count == 0)
+                    snap.CleanupLines.Add("✔ 没有明显不用的设备干扰（Voicemod/显示器音箱/16ch 口已清理或不存在）");
+                else
+                {
+                    var names = new List<string>();
+                    foreach (var c in left) names.Add(c.Name);
+                    snap.CleanupLines.Add("⚠ 还有明显不用的设备开着：" +
+                        string.Join("、", names.ToArray()) + "，点一键配置会先备份再禁用");
+                }
+            }
+            catch (Exception ex) { Log.Write("自检设备清理状态失败: " + ex.Message); }
+            var report = SignalChain.Evaluate(snap);
+            Log.Write("信号链自检 fail=" + report.HasFail + " warn=" + report.HasWarn +
+                      " pending=" + report.HasPending);
+            foreach (string l in report.Lines()) Log.Write("  自检 " + l);
+            return report;
+        }
+        private void SelfCheckDiagnostic()
+        {
+            if (micCandidates.Count == 0) RefreshAll();
+            MessageBox.Show(this,
+                "点「确定」后，请对着麦克风大声说一句话（比如数 1、2、3），说 3 秒。\r\n" +
+                "软件会逐段检测整条信号链，能自动修的直接修。",
+                "一键自检诊断", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            float peak = -1;
+            string micWinName = SpeechTranslateConfig.WindowsDisplayNameForMic(cfg.MicName);
+            DateTime until = DateTime.Now.AddSeconds(3);
+            while (DateTime.Now < until)
+            {
+                float p = CoreAudio.MicPeak(micWinName);
+                if (p > peak) peak = p;
+                Application.DoEvents();
+                Thread.Sleep(80);
+            }
+            var fixNotes = new List<string>();
+            var report = RunSelfCheck(true, peak, true, fixNotes);
+            var lines = new List<string>();
+            lines.AddRange(fixNotes);
+            lines.Add("—— 信号链自检 ——");
+            lines.AddRange(report.Lines());
+            lines.Add(report.Summary());
+            if (report.HasFail)
+                lines.Add("还修不好点「一键导出诊断包」，把 zip 发给我们排查，不用远程连接。");
+            SetResult(string.Join("\r\n", lines.ToArray()), report.HasFail);
+            RefreshAll();
         }
 
         // 一键配置：检测评分选设备（拿不准先确认） -> 基础设置 -> 系统默认 -> 绑定 SpeechTranslate -> 切翻译模式
@@ -4396,6 +4748,11 @@ namespace VoiceModeSwitcher
                       "；Chrome/Edge " + (browserRunning ? "✔运行中" : "未运行") +
                       "；Teams " + (teamsRunning ? "✔运行中" : "未运行"));
             lines.Add("检测到麦克风 " + micCandidates.Count + " 台、耳机/音箱 " + speakerCandidates.Count + " 台");
+            var pcType = PcTypeDetector.Detect();
+            lines.Add("电脑类型：" + pcType.Label + "（" + pcType.Reason + "）" +
+                      (pcType.Kind == PcKind.Laptop ? "，麦克风优先自带麦克风阵列，有 USB 耳麦结合评分与实测"
+                       : pcType.Kind == PcKind.Desktop ? "，麦克风优先外接/USB 耳麦"
+                       : "，麦克风按通用评分选"));
             // A1 失效预检：为空/断开/打不开（含蓝牙耳机采样率/独占）先明说，一键配置自动改选修复
             string a1Current; bool a1ReadOk = vm.GetString("Bus[0].Device.name", out a1Current);
             string a1Reason;
@@ -4517,6 +4874,7 @@ namespace VoiceModeSwitcher
             lines.Add((defaultsOk ? "✔ " : "✘ ") + defaultsMsg);
             if (!defaultsOk) allOk = false;
 
+            lines.AddRange(DisableUnusedEndpoints(mic, speaker));
             bool translatorOk;
             lines.Add(ConfigureTranslatorStep(mic, speaker, out translatorOk));
             if (!translatorOk) allOk = false;
@@ -4534,9 +4892,17 @@ namespace VoiceModeSwitcher
             else { lines.Add("✘ 切翻译模式有 " + failed.Count + " 项没生效，点主界面「声音异常？点此重置」后重试"); allOk = false; }
             if (running != null) CoreAudio.SetProcessMute(cfg.TranslatorExe, false);
 
-            cfg.WizardDone = baseOk;
+            // 配置后自动跑信号链自检，全部通过才报配置完成，有问题明确列出
+            var fixNotes = new List<string>();
+            var selfReport = RunSelfCheck(false, -1, false, fixNotes);
+            lines.AddRange(fixNotes);
+            lines.Add("—— 信号链自检 ——");
+            lines.AddRange(selfReport.Lines());
+            lines.Add(selfReport.Summary());
+            if (selfReport.HasFail) allOk = false;
+            cfg.WizardDone = baseOk && !selfReport.HasFail;
             cfg.Save();
-            if (baseOk) ComponentSetup.InstallState.Clear();
+            if (baseOk && !selfReport.HasFail) ComponentSetup.InstallState.Clear();
             lines.Add("没打开的应用打开后会自动配置，不用手动改。");
             lines.Add("下一步：戴上耳机，点主界面「翻译模式」，打开 WhatsApp 或 Teams 打电话就能用；" +
                       "不确定麦克风/耳机对不对，点上面「测试麦克风」说一句话、「播放耳机测试音」听一下。");
@@ -4730,6 +5096,315 @@ namespace VoiceModeSwitcher
         }
     }
 
+
+
+    // ---- v2.5 电脑类型识别：笔记本/台式机，麦克风选择按类型优先 ----
+    public enum PcKind { Unknown = 0, Laptop = 1, Desktop = 2 }
+    public static class PcTypeDetector
+    {
+        public class Result
+        {
+            public PcKind Kind = PcKind.Unknown;
+            public string Reason = "";
+            public string Label
+            {
+                get { return Kind == PcKind.Laptop ? "笔记本" : Kind == PcKind.Desktop ? "台式机" : "类型未确定"; }
+            }
+        }
+        // 纯逻辑：机箱类型（SMBIOS ChassisTypes）+ 有无电池判定，可自测
+        public static Result Classify(List<int> chassisTypes, bool? hasBattery)
+        {
+            var laptopChassis = new HashSet<int> { 8, 9, 10, 11, 14, 30, 31, 32 };
+            var desktopChassis = new HashSet<int> { 3, 4, 5, 6, 7, 15, 16, 35, 36 };
+            bool chassisLaptop = false, chassisDesktop = false;
+            foreach (int t in chassisTypes ?? new List<int>())
+            {
+                if (laptopChassis.Contains(t)) chassisLaptop = true;
+                if (desktopChassis.Contains(t)) chassisDesktop = true;
+            }
+            if (chassisLaptop)
+                return new Result { Kind = PcKind.Laptop, Reason = "机箱类型是笔记本" };
+            if (chassisDesktop && hasBattery != true)
+                return new Result { Kind = PcKind.Desktop, Reason = "机箱类型是台式机" };
+            if (hasBattery == true)
+                return new Result { Kind = PcKind.Laptop, Reason = "检测到电池" };
+            if (hasBattery == false && chassisDesktop)
+                return new Result { Kind = PcKind.Desktop, Reason = "台式机箱且无电池" };
+            if (hasBattery == false)
+                return new Result { Kind = PcKind.Desktop, Reason = "无电池" };
+            return new Result { Kind = PcKind.Unknown, Reason = "机箱/电池信号不足，按通用评分选" };
+        }
+        private static Result cached;
+        public static Result Detect()
+        {
+            if (cached != null) return cached;
+            var chassis = new List<int>();
+            bool? battery = null;
+            try
+            {
+                using (var searcher = new System.Management.ManagementObjectSearcher(
+                    "SELECT ChassisTypes FROM Win32_SystemEnclosure"))
+                    foreach (System.Management.ManagementObject obj in searcher.Get())
+                    {
+                        var types = obj["ChassisTypes"] as ushort[];
+                        if (types != null) foreach (ushort t in types) chassis.Add(t);
+                    }
+            }
+            catch (Exception ex) { Log.Write("检测机箱类型失败: " + ex.Message); }
+            try
+            {
+                using (var searcher = new System.Management.ManagementObjectSearcher(
+                    "SELECT BatteryStatus FROM Win32_Battery"))
+                {
+                    int count = 0;
+                    foreach (System.Management.ManagementObject obj in searcher.Get()) count++;
+                    battery = count > 0;
+                }
+            }
+            catch (Exception ex) { Log.Write("检测电池失败: " + ex.Message); }
+            cached = Classify(chassis, battery);
+            Log.Write("电脑类型=" + cached.Label + "（" + cached.Reason + "）chassis=" +
+                      string.Join(",", chassis.ConvertAll(t => t.ToString()).ToArray()) +
+                      " battery=" + (battery.HasValue ? battery.Value.ToString() : "?"));
+            return cached;
+        }
+    }
+
+    // ---- v2.5 声音设备清理：禁用明显不用的端点，先备份原状态、可一键恢复 ----
+    // 铁律：绝不禁用正在用的麦克风/耳机、Voicemeeter 与虚拟线端点；
+    // 只动明显不用的（Voicemod 虚拟设备、显示器音箱、CABLE 16ch 多声道口），
+    // 不确定的真实设备一律不动。
+    public static class EndpointCleanup
+    {
+        public class Candidate
+        {
+            public string Id = "";
+            public string Name = "";
+            public int Flow;
+            public int State;
+            public string Reason = "";
+        }
+        public static bool IsProtected(string name, List<string> protectedNames)
+        {
+            string n = (name ?? "").ToLowerInvariant();
+            // 正在用的麦克风/耳机最优先保护
+            foreach (string p in protectedNames ?? new List<string>())
+                if (!string.IsNullOrEmpty(p) && DeviceMatcher.NamesMatch(name, p)) return true;
+            // 明显不用的不保护（16ch 口名字含 Virtual Cable，不能被虚拟线保护误伤）
+            if (n.Contains("voicemod") || n.Contains("16ch")) return false;
+            if (n.Contains("voicemeeter")) return true;
+            if (VirtualDevices.IsLine1(name)) return true;
+            if (n.Contains("cable input") || n.Contains("cable output")) return true;
+            return false;
+        }
+        public static string DisableReason(string name, int flow)
+        {
+            string n = (name ?? "").ToLowerInvariant();
+            if (n.Contains("voicemod")) return "Voicemod 虚拟设备，翻译用不到";
+            if (n.Contains("16ch")) return "虚拟线 16 声道口，翻译用不到";
+            if (flow == CoreAudio.ERender && DeviceMatcher.IsDisplaySpeaker(name))
+                return "显示器/HDMI 音箱，外放会回环";
+            return "";
+        }
+        public static List<Candidate> Pick(List<CoreAudio.Endpoint> endpoints,
+            List<string> protectedNames)
+        {
+            var list = new List<Candidate>();
+            foreach (CoreAudio.Endpoint e in endpoints ?? new List<CoreAudio.Endpoint>())
+            {
+                if (e.State != 1) continue; // 只禁用当前启用的；已禁用/未连接不动
+                if (IsProtected(e.FriendlyName, protectedNames)) continue;
+                string reason = DisableReason(e.FriendlyName, e.Flow);
+                if (reason.Length == 0) continue; // 不确定就不动
+                list.Add(new Candidate { Id = e.Id, Name = e.FriendlyName, Flow = e.Flow,
+                    State = e.State, Reason = reason });
+            }
+            return list;
+        }
+        // 备份文件格式：每行 flow \t state \t id \t name，禁用前先写、恢复按此还原
+        public static string SerializeBackup(List<Candidate> items)
+        {
+            var sb = new StringBuilder();
+            foreach (Candidate c in items ?? new List<Candidate>())
+                sb.Append(c.Flow).Append('\t').Append(c.State).Append('\t')
+                  .Append(c.Id).Append('\t').Append(c.Name).Append("\r\n");
+            return sb.ToString();
+        }
+        public static List<Candidate> ParseBackup(string text)
+        {
+            var list = new List<Candidate>();
+            foreach (string line in (text ?? "").Split(new string[] { "\r\n", "\n" },
+                         StringSplitOptions.RemoveEmptyEntries))
+            {
+                string[] parts = line.Split('\t');
+                if (parts.Length < 4) continue;
+                int flow, state;
+                if (!int.TryParse(parts[0], out flow) || !int.TryParse(parts[1], out state)) continue;
+                list.Add(new Candidate { Flow = flow, State = state, Id = parts[2], Name = parts[3] });
+            }
+            return list;
+        }
+    }
+
+    // ---- v2.5 信号链一键自检诊断 ----
+    // 2026-12-08 别人电脑实战教训：声音不通时要逐段定位断在哪一段，
+    // 不能只报一个总结果。本类纯逻辑：输入各段检测快照，输出逐项打勾/打叉、
+    // 人话断点和修复按钮提示；真机采集与自动修复在 WizardForm.RunSelfCheck。
+    public static class SignalChain
+    {
+        public enum ItemStatus { Pass, Warn, Fail, Pending }
+        public class Item
+        {
+            public string Name = "";
+            public ItemStatus Status;
+            public string Detail = "";
+            public string FixHint = "";
+            public string Line()
+            {
+                string mark = Status == ItemStatus.Pass ? "✔"
+                            : Status == ItemStatus.Fail ? "✘" : "⚠";
+                string line = mark + " " + Name + "：" + Detail;
+                if (Status != ItemStatus.Pass && FixHint.Length > 0) line += "。修法：" + FixHint;
+                return line;
+            }
+        }
+        public class AppItem
+        {
+            public string Label = "";
+            public ItemStatus Status;
+            public string Detail = "";
+        }
+        public class Snapshot
+        {
+            public bool VmConnected;
+            public string VmError = "";
+            public string MicName = "";
+            public bool MicSignalSampled;      // 手动自检时提示说话采样；一键配置后不采样不算问题
+            public float MicPeak = -1;
+            public string CableRenderName = "";   // SpeechTranslate Messenger输入
+            public string CableCaptureName = "";  // 配置保存的 Strip2 输入
+            public string Strip2Name = "";        // Strip2 实际读回
+            public bool EnglishRouteOk;
+            public string EnglishDetail = "";
+            public bool OtherRouteOk;
+            public string OtherDetail = "";
+            public bool A1Ok;
+            public string A1Name = "";
+            public string A1Detail = "";
+            public List<AppItem> Apps = new List<AppItem>();
+            public List<string> TranslatorLines = new List<string>();
+            public bool TranslatorRunning;
+            public List<string> CleanupLines = new List<string>();
+        }
+        public class Report
+        {
+            public List<Item> Items = new List<Item>();
+            public bool HasFail { get { foreach (Item i in Items) if (i.Status == ItemStatus.Fail) return true; return false; } }
+            public bool HasWarn { get { foreach (Item i in Items) if (i.Status == ItemStatus.Warn) return true; return false; } }
+            public bool HasPending { get { foreach (Item i in Items) if (i.Status == ItemStatus.Pending) return true; return false; } }
+            public bool AllPass { get { return Items.Count > 0 && !HasFail && !HasWarn && !HasPending; } }
+            public List<string> Lines()
+            {
+                var lines = new List<string>();
+                foreach (Item i in Items) lines.Add(i.Line());
+                return lines;
+            }
+            public string Summary()
+            {
+                if (HasFail)
+                {
+                    var broken = new List<string>();
+                    foreach (Item i in Items) if (i.Status == ItemStatus.Fail) broken.Add(i.Name);
+                    return "✘ 配置还没完成，信号链断在：" + string.Join("、", broken.ToArray()) +
+                           "。按上面每项的修法点对应按钮，修好再点「一键自检诊断」确认";
+                }
+                if (HasWarn)
+                    return "⚠ 配置完成，但有提醒（见上面黄字项），声音大概率能通；想全绿按修法处理后再自检一次";
+                if (HasPending)
+                    return "✔ 配置完成，信号链自检通过；没打开的应用打开后会自动配置，不用手动改";
+                return "✔ 配置完成，信号链自检全部通过";
+            }
+        }
+        private static Item Make(string name, ItemStatus st, string detail, string fix)
+        { return new Item { Name = name, Status = st, Detail = detail, FixHint = fix ?? "" }; }
+
+        public static Report Evaluate(Snapshot s)
+        {
+            var r = new Report();
+            if (s == null) s = new Snapshot();
+            r.Items.Add(s.VmConnected
+                ? Make("Voicemeeter 连接", ItemStatus.Pass, "Banana 已连接", "")
+                : Make("Voicemeeter 连接", ItemStatus.Fail,
+                       "没连上" + (s.VmError.Length > 0 ? "（" + s.VmError + "）" : ""),
+                       "确认 Banana 已安装并打开，再点「一键配置」；还不行重启电脑"));
+            if (string.IsNullOrEmpty(s.MicName))
+                r.Items.Add(Make("麦克风", ItemStatus.Fail, "没选到真实麦克风",
+                    "插好麦克风/耳麦，点「一键配置」重新检测"));
+            else if (!s.MicSignalSampled)
+                r.Items.Add(Make("麦克风", ItemStatus.Pending,
+                    s.MicName + " 已选好；这次没采样说话声，不影响配置",
+                    "不放心点「测试麦克风」说一句话确认"));
+            else if (s.MicPeak >= 0.02f)
+                r.Items.Add(Make("麦克风信号", ItemStatus.Pass,
+                    s.MicName + " 有信号（峰值 " + s.MicPeak.ToString("0.00") + "）", ""));
+            else
+                r.Items.Add(Make("麦克风信号", ItemStatus.Fail,
+                    s.MicName + " 没测到信号，中文进不了翻译软件",
+                    "确认麦克风没被静音、耳麦插紧，点「测试麦克风」大声说一句；有信号的是别的麦就按提示换"));
+            bool pairOk = VirtualDevices.PairConsistent(s.CableRenderName, s.Strip2Name);
+            r.Items.Add(pairOk
+                ? Make("虚拟线配对", ItemStatus.Pass,
+                       s.CableRenderName + " ↔ " + s.Strip2Name + "，两头同一套线", "")
+                : Make("虚拟线配对", ItemStatus.Fail,
+                       "两头对不上（SpeechTranslate 发到「" + s.CableRenderName +
+                       "」，Voicemeeter 英语路在「" + s.Strip2Name + "」等），英文进不了调音台",
+                       "点「一键配置」，软件会自动把两头改成同一套线"));
+            r.Items.Add(s.EnglishRouteOk
+                ? Make("英语路 B1 路由", ItemStatus.Pass, s.EnglishDetail, "")
+                : Make("英语路 B1 路由", ItemStatus.Fail, s.EnglishDetail,
+                       "点主界面「声音异常？点此重置」或重新点「一键配置」"));
+            r.Items.Add(s.OtherRouteOk
+                ? Make("对方路 AUX/B2 路由", ItemStatus.Pass, s.OtherDetail, "")
+                : Make("对方路 AUX/B2 路由", ItemStatus.Fail, s.OtherDetail,
+                       "点主界面「声音异常？点此重置」或重新点「一键配置」"));
+            r.Items.Add(s.A1Ok
+                ? Make("耳机输出 A1", ItemStatus.Pass, s.A1Name + " 可用", "")
+                : Make("耳机输出 A1", ItemStatus.Fail,
+                       s.A1Detail.Length > 0 ? s.A1Detail : "A1 设备打不开，耳机里没声音",
+                       "点「一键配置」自动改选已连接耳机/音箱；蓝牙耳机先重新连接或换有线"));
+            foreach (AppItem app in s.Apps)
+                r.Items.Add(Make(app.Label + " 指派", app.Status, app.Detail,
+                    app.Status == ItemStatus.Pending ? "打开它后自动配置，不用手动改"
+                    : app.Status == ItemStatus.Pass ? ""
+                    : "开始通话/播放后等几秒自动重试；还不行点「一键配置」"));
+            if (s.TranslatorLines.Count == 0)
+                r.Items.Add(Make("SpeechTranslate 设置", ItemStatus.Fail,
+                    "四项设备还没确认", "点「一键配置」自动设置，或按使用清单手动设四项"));
+            else
+                foreach (string line in s.TranslatorLines)
+                {
+                    string t = line.TrimStart();
+                    ItemStatus st = t.StartsWith("✔") ? ItemStatus.Pass
+                                  : t.StartsWith("✘") ? ItemStatus.Fail : ItemStatus.Warn;
+                    string detail = t.Length > 2 ? t.Substring(2).Trim() : t;
+                    r.Items.Add(Make("SpeechTranslate", st, detail,
+                        st == ItemStatus.Pass ? "" : "点「一键配置」自动改；改不动按这项提示手动改"));
+                }
+            foreach (string line in s.CleanupLines)
+            {
+                string t = line.TrimStart();
+                ItemStatus st = t.StartsWith("✔") ? ItemStatus.Pass
+                              : t.StartsWith("✘") ? ItemStatus.Fail : ItemStatus.Warn;
+                r.Items.Add(Make("声音设备清理", st,
+                    t.Length > 2 ? t.Substring(2).Trim() : t,
+                    st == ItemStatus.Pass ? "" : "点「一键配置」清理，或点「恢复被禁用的声音设备」还原"));
+            }
+            if (!s.TranslatorRunning)
+                r.Items.Add(Make("SpeechTranslate 运行", ItemStatus.Pending,
+                    "还没打开，配置已备好", "打开 SpeechTranslate 后自动生效"));
+            return r;
+        }
+    }
 
     // 自动设置 SpeechTranslate：只改它的文本配置文件（先备份），不改程序本体，不做界面点击自动化。
     // 正确值：扬声器=用户耳机，Messenger输入=Line 1，Messenger输出=Voicemeeter Out B2，麦克风保持真麦克风不动。
@@ -5881,9 +6556,14 @@ namespace VoiceModeSwitcher
             if (id == SettingId.Recognition || id == SettingId.TextTranslation)
             {
                 string v = current ?? "";
+                // v2.5 真机：文字翻译选 Google 是常见现状，必须能自动改回本地
                 return v.Contains("本地") || v.Contains("在线") || v.Contains("云") ||
+                       v.Contains("谷歌") || v.Contains("百度") || v.Contains("有道") ||
                        ContainsIgnoreCase(v, "local") || ContainsIgnoreCase(v, "online") ||
-                       ContainsIgnoreCase(v, "cloud") || ContainsIgnoreCase(v, "api");
+                       ContainsIgnoreCase(v, "cloud") || ContainsIgnoreCase(v, "api") ||
+                       ContainsIgnoreCase(v, "google") || ContainsIgnoreCase(v, "deepl") ||
+                       ContainsIgnoreCase(v, "bing") || ContainsIgnoreCase(v, "microsoft") ||
+                       ContainsIgnoreCase(v, "azure") || ContainsIgnoreCase(v, "openai");
             }
             if (id == SettingId.TtsType)
             {
@@ -5920,6 +6600,65 @@ namespace VoiceModeSwitcher
             // 没定位到的字段由 VerifySettings 逐项报明，用户按清单手动设。
             return text;
         }
+        // 非设备项没设对时说人话：现在是什么、有什么影响、手动改哪项（v2.5）
+        public static string NonDeviceHint(SettingId id, string current)
+        {
+            string v = current ?? "";
+            if (id == SettingId.TextTranslation &&
+                (ContainsIgnoreCase(v, "google") || v.Contains("谷歌")))
+                return "现在是 Google，联网翻译、文字会发到 Google；点一键配置可自动改「本地」，改不动请在 SpeechTranslate 设置里手动把文字翻译改「本地」";
+            if (id == SettingId.Recognition)
+                return "现在是「" + v + "」，建议改「本地」：识别在本机跑、不联网；点一键配置可自动改，改不动请在 SpeechTranslate 设置里手动把语音识别改「本地」";
+            if (id == SettingId.TextTranslation)
+                return "现在是「" + v + "」，建议改「本地」：翻译在本机跑、不联网；点一键配置可自动改，改不动请在 SpeechTranslate 设置里手动把文字翻译改「本地」";
+            return "现在是「" + v + "」，建议改「微软」；点一键配置可自动改，改不动请在 SpeechTranslate 设置里手动把 TTS类型改「微软」";
+        }
+        // 只读核对当前 SpeechTranslate 配置（自检用，不写文件、不要求关闭软件）：
+        // 选文件仍靠强证据，证据不足明确报没确认，绝不拿别的文件冒充。
+        public static List<string> VerifyCurrent(DesiredSettings desired, string learnedPath)
+        {
+            var lines = new List<string>();
+            try
+            {
+                var dirs = CandidateDirs(FindExePath());
+                var candidates = ScanCandidateFiles(dirs);
+                if (!string.IsNullOrEmpty(learnedPath) && File.Exists(learnedPath) &&
+                    !candidates.Contains(learnedPath))
+                    candidates.Insert(0, learnedPath);
+                var evidences = new List<CandidateEvidence>();
+                foreach (string file in candidates)
+                {
+                    try
+                    {
+                        Encoding enc; bool bom;
+                        string text = ReadTextPreservingEncoding(file, out enc, out bom);
+                        if (!LooksLikeText(text)) continue;
+                        bool learned = !string.IsNullOrEmpty(learnedPath) &&
+                            string.Equals(file, learnedPath, StringComparison.OrdinalIgnoreCase);
+                        evidences.Add(EvaluateCandidate(file, text, desired, learned));
+                    }
+                    catch { }
+                }
+                string reason;
+                CandidateEvidence best = ChooseBestCandidate(evidences, out reason);
+                if (best == null)
+                {
+                    lines.Add("✘ SpeechTranslate 配置：没锁定真实配置文件（" + reason +
+                              "），点「学习翻译软件配置位置」锁定后再一键配置");
+                    return lines;
+                }
+                Encoding enc2; bool bom2;
+                string after = ReadTextPreservingEncoding(best.Path, out enc2, out bom2);
+                lines.AddRange(VerifySettings(after, desired));
+            }
+            catch (Exception ex)
+            {
+                Log.Write("自检核对 SpeechTranslate 配置失败: " + ex.Message);
+                lines.Add("✘ SpeechTranslate 配置：核对失败，点「一键配置」重试或导出诊断包");
+            }
+            return lines;
+        }
+
         // 读回验证：对一份配置文本按字段逐项判定，返回每项状态行。
         // 字段键没识别出来就明确报没设对，绝不拿全文特征词冒充该字段已正确
         // （v1.4 真机 bug：文件里别处有 Out B2 字样时，Messenger输出=B1 也被打勾）。
@@ -5949,10 +6688,10 @@ namespace VoiceModeSwitcher
                     lines.Add("✔ " + label + " 已设好");
                 else if (string.IsNullOrEmpty(DesiredValue(id, d)))
                     lines.Add("✘ " + label + "：耳机未连接，请先连上耳机再点一键配置");
-                else if (!CanSetValue(id, bad.Value, d))
-                    lines.Add("✘ " + label + "：没设好，请手动核对");
+                else if (!isDevice)
+                    lines.Add("⚠ " + label + "：" + NonDeviceHint(id, bad.Value));
                 else
-                    lines.Add("✘ " + label + "：没设好，请手动核对");
+                    lines.Add("✘ " + label + "：现在是「" + bad.Value + "」，没设好，请手动核对");
             }
             return lines;
         }
@@ -6092,7 +6831,7 @@ namespace VoiceModeSwitcher
             cfg.WebOnByMode[2] = true; cfg.MyGain = -3;
             cfg.SaveTo(tmp);
             var loaded = AppConfig.LoadFrom(tmp);
-            Check(loaded.MicName == "麦克风阵列" && loaded.Mode == VoiceMode.Share && loaded.WebOnByMode[2] && loaded.MyGain == -3 && loaded.WizardDone, "配置存取一致");
+            Check(loaded.MicName == "麦克风阵列" && loaded.Mode == VoiceMode.Normal && loaded.WebOnByMode[1] && loaded.MyGain == -3 && loaded.WizardDone, "配置存取一致");
             try { File.Delete(tmp); } catch { }
 
             Check(CoreAudio.IsProtectedProcess("voicemeeterpro.exe"), "不误静音Voicemeeter");
@@ -7180,6 +7919,121 @@ namespace VoiceModeSwitcher
                     new List<DeviceInfo> { bt }, new List<string> { bt.Name }, "", t0);
                 Check(rBtOnly.Action == A1Action.Repaired && rBtOnly.Candidate.Name == bt.Name &&
                       !repBtOnly.IsBlacklisted(bt.Name), "v21只有蓝牙且未失效照常选");
+            }
+
+
+            // ---- v2.5 信号链自检 + SpeechTranslate 本地优先 ----
+            {
+                var snapOk = new SignalChain.Snapshot
+                {
+                    VmConnected = true, MicName = "麦克风阵列", MicSignalSampled = true, MicPeak = 0.4f,
+                    CableRenderName = "Line 1 (Virtual Audio Cable)",
+                    CableCaptureName = "Line 1 (Virtual Audio Cable)",
+                    Strip2Name = "Line 1 (Virtual Audio Cable)",
+                    EnglishRouteOk = true, EnglishDetail = "合成英语进 B1",
+                    OtherRouteOk = true, OtherDetail = "对方声音进 B2",
+                    A1Ok = true, A1Name = "耳机 (Test)",
+                    TranslatorRunning = true,
+                    TranslatorLines = new List<string> { "✔ 麦克风 已设好", "✔ 文字翻译 已设好" }
+                };
+                snapOk.Apps.Add(new SignalChain.AppItem { Label = "Microsoft Teams",
+                    Status = SignalChain.ItemStatus.Pass, Detail = "已配置好" });
+                var repOk = SignalChain.Evaluate(snapOk);
+                Check(repOk.AllPass && repOk.Summary().Contains("全部通过"), "v25信号链全通才报全部通过");
+                // v2.4 真机断点：Line 1 配 CABLE Output 必须打叉并指出修法
+                snapOk.Strip2Name = "CABLE Output (VB-Audio Virtual Cable)";
+                var repPair = SignalChain.Evaluate(snapOk);
+                Check(repPair.HasFail && repPair.Summary().Contains("虚拟线配对") &&
+                      string.Join("\n", repPair.Lines().ToArray()).Contains("一键配置"),
+                      "v25虚拟线配对不一致打叉指出断点");
+                snapOk.Strip2Name = "Line 1 (Virtual Audio Cable)";
+                // 没打开的应用是待办不是失败，不假报也不吓人
+                snapOk.Apps[0].Status = SignalChain.ItemStatus.Pending;
+                snapOk.Apps[0].Detail = "没打开，打开后自动配置";
+                var repPending = SignalChain.Evaluate(snapOk);
+                Check(!repPending.HasFail && repPending.HasPending &&
+                      repPending.Summary().Contains("打开后会自动配置"), "v25应用没打开算待办不算失败");
+                // 麦克风没信号打叉；一键配置后未采样只算待确认
+                snapOk.MicPeak = 0.001f;
+                Check(SignalChain.Evaluate(snapOk).HasFail, "v25麦克风没信号打叉");
+                snapOk.MicSignalSampled = false; snapOk.MicPeak = -1;
+                Check(!SignalChain.Evaluate(snapOk).HasFail, "v25未采样麦克风不误报失败");
+                // 文字翻译 Google 可自动改本地（v2.5 真机现状）
+                var gDesired = new SpeechTranslateConfig.DesiredSettings
+                {
+                    MicName = "麦克风阵列", SpeakerName = "耳机 (Test)",
+                    Line1Name = "Line 1 (Virtual Audio Cable)",
+                    OutB2Name = "Voicemeeter Out B2 (VB-Audio Voicemeeter VAIO)"
+                };
+                var gChanges = new List<string>(); var gUnrec = new List<string>();
+                string gFixed = SpeechTranslateConfig.ApplyDesiredSettings(
+                    "{\"textTranslation\":\"Google\",\"speechRecognition\":\"在线\",\"ttsType\":\"谷歌\"}",
+                    gDesired, gChanges, gUnrec);
+                Check(gFixed.Contains("\"textTranslation\":\"本地\"") &&
+                      gFixed.Contains("\"speechRecognition\":\"本地\"") &&
+                      gFixed.Contains("\"ttsType\":\"微软\""), "v25文字翻译Google自动改本地");
+                string gHint = SpeechTranslateConfig.NonDeviceHint(
+                    SpeechTranslateConfig.SettingId.TextTranslation, "Google");
+                Check(gHint.Contains("联网") && gHint.Contains("手动"), "v25Google改不动时提示联网与手动改法");
+            }
+
+
+            // ---- v2.5 电脑类型 + 声音设备清理 ----
+            {
+                Check(PcTypeDetector.Classify(new List<int> { 9 }, true).Kind == PcKind.Laptop,
+                      "v25笔记本机箱识别");
+                Check(PcTypeDetector.Classify(new List<int> { 3 }, false).Kind == PcKind.Desktop,
+                      "v25台式机箱识别");
+                Check(PcTypeDetector.Classify(new List<int>(), true).Kind == PcKind.Laptop,
+                      "v25有电池判笔记本");
+                Check(PcTypeDetector.Classify(new List<int>(), null).Kind == PcKind.Unknown,
+                      "v25信号不足不硬判");
+                var lapMic = DeviceMatcher.ScoreMic(
+                    new DeviceInfo { Name = "麦克风阵列 (Intel)", Type = 3 }, "", "", "", null, PcKind.Laptop);
+                var deskMic = DeviceMatcher.ScoreMic(
+                    new DeviceInfo { Name = "麦克风阵列 (Intel)", Type = 3 }, "", "", "", null, PcKind.Desktop);
+                Check(lapMic.Score > deskMic.Score && lapMic.ReasonText.Contains("笔记本"),
+                      "v25笔记本阵列优先台式机降权");
+                var eps = new List<CoreAudio.Endpoint>
+                {
+                    new CoreAudio.Endpoint { Id = "1", FriendlyName = "麦克风 (Voicemod Virtual Audio Device)", Flow = 1, State = 1 },
+                    new CoreAudio.Endpoint { Id = "2", FriendlyName = "CQ27G2S (NVIDIA High Definition Audio)", Flow = 0, State = 1 },
+                    new CoreAudio.Endpoint { Id = "3", FriendlyName = "CABLE In 16ch (VB-Audio Virtual Cable)", Flow = 0, State = 1 },
+                    new CoreAudio.Endpoint { Id = "4", FriendlyName = "Voicemeeter Input (VB-Audio Voicemeeter VAIO)", Flow = 0, State = 1 },
+                    new CoreAudio.Endpoint { Id = "5", FriendlyName = "Line 1 (Virtual Audio Cable)", Flow = 0, State = 1 },
+                    new CoreAudio.Endpoint { Id = "6", FriendlyName = "CABLE Input (VB-Audio Virtual Cable)", Flow = 0, State = 1 },
+                    new CoreAudio.Endpoint { Id = "7", FriendlyName = "耳机 (JLab GO Pop+)", Flow = 0, State = 1 },
+                    new CoreAudio.Endpoint { Id = "8", FriendlyName = "麦克风阵列 (Intel)", Flow = 1, State = 1 },
+                    new CoreAudio.Endpoint { Id = "9", FriendlyName = "Speaker (Realtek Audio)", Flow = 0, State = 1 },
+                    new CoreAudio.Endpoint { Id = "10", FriendlyName = "线路 (Voicemod Virtual Audio Device)", Flow = 0, State = 2 },
+                };
+                var picked = EndpointCleanup.Pick(eps,
+                    new List<string> { "麦克风阵列 (Intel)", "耳机 (JLab GO Pop+)" });
+                Check(picked.Count == 3, "v25只禁用Voicemod/显示器/16ch三类");
+                bool touchedProtected = false;
+                foreach (var pc in picked) if (pc.Id == "4" || pc.Id == "5" || pc.Id == "6" ||
+                    pc.Id == "7" || pc.Id == "8" || pc.Id == "9") touchedProtected = true;
+                Check(!touchedProtected, "v25绝不碰在用麦耳机与虚拟线端点");
+                var round = EndpointCleanup.ParseBackup(EndpointCleanup.SerializeBackup(picked));
+                Check(round.Count == 3 && round[0].Id == picked[0].Id && round[0].State == 1,
+                      "v25禁用备份可往返恢复");
+            }
+
+
+            // ---- v2.5 双模式迁移 + 等比例缩放 ----
+            {
+                string tmpCfg = Path.Combine(Path.GetTempPath(), "vms-selftest-migrate-" + Guid.NewGuid().ToString("N") + ".ini");
+                File.WriteAllText(tmpCfg, "Mode=2\r\nWebOnShare=1\r\nWebOnNormal=0\r\n", Encoding.UTF8);
+                var migrated = AppConfig.LoadFrom(tmpCfg);
+                Check(migrated.Mode == VoiceMode.Normal && migrated.WebOnByMode[1],
+                      "v25旧共享模式迁移为正常加网页开关开");
+                try { File.Delete(tmpCfg); } catch { }
+                Check(WindowFit.ScaleFor(new Rectangle(0, 0, 1920, 1040), new Size(640, 872)) == 1f,
+                      "v25大屏保持设计尺寸不放大");
+                float smallScale = WindowFit.ScaleFor(new Rectangle(0, 0, 1024, 680), new Size(640, 872));
+                Check(smallScale > 0.7f && smallScale < 0.75f, "v25小屏等比例缩小");
+                Check(WindowFit.ScaleFor(new Rectangle(0, 0, 400, 400), new Size(640, 872)) == 0.6f,
+                      "v25极小屏缩放有下限不变形");
             }
 
             // ---- v2.2 窗口分辨率适配 ----
