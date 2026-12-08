@@ -1,6 +1,6 @@
 {
-  "version": "2.6.0",
+  "version": "2.7.0",
   "download_url": "https://github.com/yixiulab/VoiceModeSwitcher/raw/main/VoiceModeSwitcher.exe",
-  "sha256": "27ca83b77bf96253070167ebf32555ba3aff83dc2e421f27372ef5e99cee4245",
-  "notes": "v2.6 自动更新：每天检查 GitHub 新版，下载校验 SHA256 后自动替换重启，失败回滚旧版；主界面可关自动更新、可手动检查更新。"
+  "sha256": "49f16292d4c3f0b9937d6abd38d46232839378fbd6925b4fe414de70d767f11e",
+  "notes": "v2.7 回退修复：核心路由与指派回 v2.4 已验证行为（WhatsApp/Teams 输出恒 AUX、输入恒 B1，翻译模式对方路只进 B2 不进 A1）；耳机硬优先于外放音箱防回音；禁用不用设备默认关闭；保留双模式、自动更新、Logo、等比例自适应。"
 }
